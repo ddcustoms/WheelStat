@@ -18,7 +18,7 @@ DIY tyre-pressure monitor for a 4WD plus caravan (10 tyres: 4 + 4 + a spare each
 - Local scanning never depends on the repeater: in-car sensors are always read directly. Repeater data only updates a sensor if newer than what the display unit already has.
 - BLE callbacks (and ESP-NOW / radio callbacks) must stay short: copy data under `portENTER_CRITICAL(&mux)` and decode in `loop()`.
 - Sensors are identified by a key string: a lowercase MAC for BLE (`aa:bb:cc:dd:ee:ff`); 433 MHz sensors use `433:<profile index>:<id hex>`. The profile index is in saved keys and in `WsRf433Pkt`, so `RF433_PROFILES` is append-only and must match on both units. `TpmsFamily` values are saved as numbers: append only (before `FAM_COUNT`).
-- Decoders are per sensor family (`decodeTPMS(family, bytes, len, out)` in `wheelstat_decoders.h`). The SYTPMS/"BR" family (ac:15:85) is implemented and verified by the user. Sysgration/TP630 (80..87:ea:ca) is implemented from a byte table the user supplied (2026-12-02), cross-checked with the Theengs Decoder, but not yet verified on a real sensor. The other families are stubs that return false. Do not invent byte layouts for them.
+- Decoders are per sensor family (`decodeTPMS(family, bytes, len, out)` in `wheelstat_decoders.h`). The SYTPMS/"BR" family (ac:15:85) is implemented and verified by the user. Sysgration/TP630 (80..87:ea:ca) is implemented from a byte table the user supplied (2026-12-02), cross-checked with the Theengs Decoder, but not yet verified on a real sensor. LyTPMS (`FAM_LYTPMS`, company ID 0x00AC) is implemented from community docs (julianjc84/TPMS PROTOCOL.md, bkbilly/tpms_ble); the user checked one frame against a gauge. The other families are stubs that return false. Do not invent byte layouts for them.
 - Alarm limits use NAN for "disabled" and are persisted in flash; all pressures in psi.
 - Must compile on arduino-esp32 core 2.x and 3.x (user is on 3.3.12, ESP-IDF 5.x): ESP-NOW receive callback and some BLE types differ, handled with `ESP_ARDUINO_VERSION` checks.
 - Settings live in the Preferences namespace `"wheelstat"` (renamed from `"tpms"`, so old saved settings are not picked up).
@@ -57,6 +57,12 @@ Done:
 
 Not verified yet:
 - Nothing has run on hardware. User has RadioLib 8.0.0; 8.x uses `begin(ConfigFSK_t)` (Hz/bps integers) and `setIrqAction`, 6.x/7.x the float `begin()` and `setPacketReceivedAction` (switched on `RADIOLIB_VERSION_MAJOR` in `wheelstat_433.h`). Only the 8.x branch has been compiled.
+- LyTPMS decoder (`decodeLyTpms`) handles the sensors used with the "LYTPMS" app. Frames are 17 bytes and start with `ac 00`; the payload `p` follows.
+  - Pressure: `p[1]` plus bit 8 in `p[6]`, times 0.03144 bar, gauge. The user checked it: `3f` read 1.98 bar against a 2.0 bar gauge.
+  - Temperature: `p[2]` − 55. It read 26 °C with 22 °C ambient, which is not confirmed yet.
+  - Battery: `p[4..5]` in mV, big-endian (tentative). Another source reads `p[0]` as the battery instead.
+  - Status: `p[3]` is mapped to the falling/rising flags only. It is not mapped to the alarm flag, because 0x03 was seen on a healthy tyre.
+  - Family detection: the filter now checks the company ID before the UUID, because LyTPMS and Sysgration both advertise UUID 0xFBB0. A sensor saved as Sysgration still decodes LyTPMS frames, because the dispatcher tries both decoders.
 - Sysgration pressure is decoded as gauge pressure. That is unverified: Theengs only gives Pa (divided by 100000 for bar). A sensor off the tyre should read about 0 psi if the value is gauge, or about 14.7 psi if it is absolute. The user's example, `E3 6D 00 00`, is 28131 Pa, which is 4.1 psi.
 - Unknown on purpose: which 433 sensor the user will use. Do not guess its protocol; frames are forwarded raw and shown in hex so the layout can be worked out. Then fill in the profile and `decodeRf433A()` (which must validate the sensor's checksum, since noise produces junk frames and junk IDs).
 

@@ -15,7 +15,8 @@ enum TpmsFamily : uint8_t {
   FAM_WOAN,
   FAM_TELINK,
   FAM_RF433_A,      // 433 MHz template profile (layout unknown until the sensor is chosen)
-  FAM_COUNT         // keep last; families are saved in flash as numbers, so only append above
+  FAM_LYTPMS,       // "LYTPMS" app sensors (company ID 0x00AC, also advertise UUID 0xFBB0)
+  FAM_COUNT        // keep last; families are saved in flash as numbers, so only append above
 };
 
 inline const char* familyName(TpmsFamily f) {
@@ -27,6 +28,7 @@ inline const char* familyName(TpmsFamily f) {
     case FAM_TELINK:     return "Telink/Generic";
     case FAM_GENERIC:    return "Generic";
     case FAM_RF433_A:    return "433/A template";
+    case FAM_LYTPMS:     return "LyTPMS";
     default:             return "-";
   }
 }
@@ -61,6 +63,7 @@ static const TpmsIdRule KNOWN_TPMS_UUIDS[] = {
 static const TpmsIdRule KNOWN_TPMS_COMPANY_IDS[] = {
   { 0x0100, FAM_SYSGRATION },
   { 0x0B99, FAM_GOODYEAR },
+  { 0x00AC, FAM_LYTPMS },
 };
 
 // Family from a lowercase "aa:bb:cc:dd:ee:ff" address only (FAM_NONE if no rule matches)
@@ -83,19 +86,20 @@ inline bool isKnownTpmsSensor(BLEAdvertisedDevice& dev, const String& addr,
   TpmsFamily f = familyFromMac(addr);
   if (f != FAM_NONE) { if (family) *family = f; return true; }
 
-  // 2. Advertised service UUIDs
-  for (const auto& r : KNOWN_TPMS_UUIDS) {
-    if (dev.isAdvertisingService(BLEUUID(r.id))) {
-      if (family) *family = r.family;
-      return true;
-    }
-  }
-
-  // 3. Manufacturer company ID
+  // 2. Manufacturer company ID - checked before the UUID because LyTPMS and
+  //    Sysgration sensors both advertise UUID 0xFBB0 but differ in company ID
   if (mfgLen >= 2) {
     uint16_t cid = mfg[0] | (mfg[1] << 8);
     for (const auto& r : KNOWN_TPMS_COMPANY_IDS) {
       if (cid == r.id) { if (family) *family = r.family; return true; }
+    }
+  }
+
+  // 3. Advertised service UUIDs
+  for (const auto& r : KNOWN_TPMS_UUIDS) {
+    if (dev.isAdvertisingService(BLEUUID(r.id))) {
+      if (family) *family = r.family;
+      return true;
     }
   }
 
