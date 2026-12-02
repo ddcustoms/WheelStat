@@ -54,6 +54,7 @@
 #include "wheelstat_decoders.h"
 #include "wheelstat_proto.h"
 #include "wheelstat_433.h"
+#include "wheelstat_gui.h"   // touchscreen UI (ESP32-S3 / Waveshare 5B only; empty stubs otherwise)
 #include <WiFi.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
@@ -1571,6 +1572,87 @@ void pollSerial() {
 }
 
 // ------------------------------------------------------------------
+// Touchscreen: publish a snapshot for the UI and run its touch commands (all from loop())
+// ------------------------------------------------------------------
+static_assert(MAX_SENSORS <= WS_GUI_MAX_TYRES, "GUI snapshot too small for MAX_SENSORS");
+static_assert(AL_HIGH_P == 0x01 && AL_LOW_P == 0x02 && AL_LOSS == 0x04 && AL_HIGH_T == 0x08 &&
+              AL_LOW_BATT == 0x10 && AL_LOW_SIG == 0x20 && AL_SENSOR == 0x40 && AL_LOST == 0x80,
+              "GUI_ALARM_NAME / GUI_ALARM_WORD in wheelstat_gui.h follow these bit numbers");
+
+static const uint32_t GUI_PUBLISH_MS = 500;
+GuiSnapshot guiBuild;            // global: too big for loop()'s stack
+uint32_t    guiLastPublish = 0;
+
+void guiPublish() {
+  GuiSnapshot& g = guiBuild;
+  g.seq++;
+  g.monitoring = monitoring;
+  g.staleMs = STALE_MS;
+  g.statusWarn = false;
+  switch (repeaterState()) {
+    case RS_ACTIVE:    strlcpy(g.status, "Repeater OK", sizeof(g.status)); break;
+    case RS_SEARCHING: strlcpy(g.status, "Repeater not heard", sizeof(g.status)); g.statusWarn = true; break;
+    default:           g.status[0] = 0; break;   // off or not paired: nothing to report
+  }
+  if (!monitoring) { strlcpy(g.status, "Monitoring OFF", sizeof(g.status)); g.statusWarn = true; }
+
+  g.count = 0;
+  for (size_t i = 0; i < sensors.size() && g.count < WS_GUI_MAX_TYRES; i++) {
+    const Sensor& sn = sensors[i];
+    GuiTyre& t = g.t[g.count++];
+    uint32_t lastSeen;
+    int rssi;
+    uint8_t src;
+    portENTER_CRITICAL(&mux);          // written by the BLE callback
+    lastSeen = sn.lastSeen;
+    rssi = sn.rssi;
+    src = sn.src;
+    portEXIT_CRITICAL(&mux);
+
+    t.idx = (uint8_t)i;
+    t.vehicle = sn.vehicle;
+    t.pos = sn.pos;
+    t.alarms = sn.alarmActive;
+    t.acked = sn.acked;
+    t.seen = lastSeen != 0;
+    t.decoded = sn.hasReading;
+    strlcpy(t.key, sn.addr.c_str(), sizeof(t.key));
+    strlcpy(t.label, sn.label.c_str(), sizeof(t.label));
+    strlcpy(t.title, sensorTitle(sn).c_str(), sizeof(t.title));
+    const char* tag = t.seen ? srcTag(src, sn) : "[NONE]";   // "[LOCAL BLE]" -> "LOCAL BLE"
+    strlcpy(t.via, tag + 1, sizeof(t.via));
+    char* br = strchr(t.via, ']');
+    if (br) *br = 0;
+    strlcpy(t.family, familyName(sn.family), sizeof(t.family));
+    t.lastSeenMs = lastSeen;
+    t.psi = sn.last.pressurePsi;
+    t.tempC = (int16_t)sn.last.tempC;
+    t.battV = sn.last.batteryV;
+    t.battPct = sn.last.batteryPct;
+    t.rssi = (int16_t)rssi;
+    for (uint8_t b = 0; b < 8; b++) {
+      t.alarmAt[b] = sn.alarmAt[b];
+      strlcpy(t.alarmText[b], sn.alarmText[b], sizeof(t.alarmText[b]));
+    }
+  }
+  guiSubmit(g);
+}
+
+void guiService() {
+  if (!WS_ENABLE_GUI) return;        // no screen on this build
+  char cmd[48];
+  if (guiTakeCommand(cmd, sizeof(cmd))) {
+    Serial.printf("> %s   (touchscreen)\n", cmd);
+    handleCommand(String(cmd));
+    guiLastPublish = 0;              // show the result straight away
+  }
+  if (millis() - guiLastPublish >= GUI_PUBLISH_MS) {
+    guiLastPublish = millis();
+    guiPublish();
+  }
+}
+
+// ------------------------------------------------------------------
 // Arduino entry points
 // ------------------------------------------------------------------
 void setup() {
@@ -1583,6 +1665,7 @@ void setup() {
   loadRepeater();
   loadLimits();
   loadRadio();
+  bool haveScreen = guiBegin();   // touchscreen (false on boards without one)
   startEspNow();   // before BLE init; both radios share the 2.4 GHz front end
 
   // BLE is set up even when switched off, so "radio ble|both" works without a reboot
@@ -1595,6 +1678,13 @@ void setup() {
 
   rf433Begin(onLocalRf433, radioMode & WS_RADIO_433, rf433ActiveProfile());
   Serial.printf("Radio mode %s\n", wsRadioModeName(radioMode));
+
+  // With a screen this is a stand-alone display: start monitoring at power-up
+  if (haveScreen && !sensors.empty()) {
+    monitoring = true;
+    monitorStartMs = millis();
+    Serial.println("Monitoring ON (started at power-up because a screen is fitted)");
+  }
 
   printHelp();
 }
@@ -1611,6 +1701,7 @@ void loop() {
   processFresh(monitoring);   // decode new data from any source (prints only while monitoring)
   serviceRepeater();
   serviceAlarms();   // sensor-lost detection and 60 s reminders
+  guiService();      // touchscreen snapshot + touch commands
 }
 
 /*

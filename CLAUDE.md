@@ -57,6 +57,36 @@ Done:
   - Load monitor: `load`, `load reset`, `load save`. An esp_timer samples every second: CPU % per core (idle run-time counters, core 3.x only), free heap / largest block, stack high-water marks (loop, web, rf433); plus rx queue peak/drops, slowest web request, web command wait, phones connected. Worst values are saved in flash (`loadpk`) every 10 min when worse, hourly otherwise.
   - No PIN on settings changes: anyone with the Wi-Fi password can change limits.
 
+- Touchscreen UI (branch `main-gui` only, started 2026-12-02), for the Waveshare ESP32-S3-Touch-LCD-5B (1024x600, landscape):
+  - Libraries: lvgl 8.4.0, ESP32_Display_Panel 2.0.0, ESP32_IO_Expander 2.0.0, esp-lib-utils 0.2.3. These were installed with arduino-cli.
+  - Files in `wheelstat_scanner/`, all on `main-gui`:
+    - `wheelstat_gui_cfg.h`: the `WS_ENABLE_GUI` switch. It is 1 only when `CONFIG_IDF_TARGET_ESP32S3`, so a plain ESP32 build needs no LVGL.
+    - `wheelstat_gui.h`: the UI.
+    - `lvgl_v8_port.h` and `lvgl_v8_port.cpp`: copied from the library's lvgl_v8 simple_port example. The `.cpp` is wrapped in `#if WS_ENABLE_GUI`.
+    - `lv_conf.h`: montserrat 14/16/20/24/28/48 only, no perf monitor.
+    - `esp_panel_board_supported_conf.h`: `BOARD_WAVESHARE_ESP32_S3_TOUCH_LCD_5_B` is enabled.
+    - `esp_panel_drivers_conf.h` and `esp_utils_conf.h`: unchanged copies.
+  - S3 build: `--fqbn "esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M,PartitionScheme=app3M_fat9M_16MB"`, build path `...\wheelstat-build\scanner-s3`.
+  - Threading: `loop()` calls `guiService()`.
+    - Every 500 ms it publishes a plain-data `GuiSnapshot` (`guiPublish` -> `guiSubmit`, under a FreeRTOS mutex).
+    - It runs touch commands taken from a one-slot buffer (`guiTakeCommand` -> `handleCommand`).
+    - An `lv_timer` (250 ms) in the LVGL port task copies the snapshot and updates the widgets.
+    - The UI never touches `sensors` or the settings.
+  - Layout: an overhead view with the vehicles driving left.
+    - Top row = right side, bottom row = left side.
+    - Columns: car axles front to rear, then car spare (centred), then caravan axles, caravan spare, then tyres with no position or no vehicle.
+    - Tile width scales; `GUI_MAX_COLS` = 6 at 1024 px (minimum 150 px tiles).
+    - More columns than that go on pages (< > in the header). A vehicle is kept on one page when it fits.
+  - Colours: light grey background, black = OK, amber = stale (not heard for `STALE_MS`, or never decoded), red = alarm. An alarm tile also gets a thick red border and a pink fill.
+  - Alarm bar along the bottom: shows the newest unacknowledged alarm in full. Tapping it sends `ack <idx> <alarm>` and hides that alarm straight away, waiting up to 5 s for the next snapshot to confirm. With no new alarms it shows "All tyres OK" or "N acknowledged, still active".
+  - Close-up window (tap a tile, or opens itself on a new unacknowledged alarm, switching page if needed):
+    - Shows pressure (psi and bar), temperature, battery, RSSI, last heard and path, sensor family and key.
+    - Shows every active alarm with its detail and when it was raised.
+    - Closed with Close. It does not cover the alarm bar.
+  - With a screen fitted, monitoring starts at power-up when sensors are saved.
+  - Setup (adding, naming, `assign`, `pos`) is still serial-only.
+  - Not run on hardware yet. Things to check: colours and contrast, touch, screen drift with BLE/ESP-NOW busy (bounce buffer `width*10` from the board config; LVGL anti-tearing mode left at 0), and Serial over USB (the IDE's USB CDC On Boot setting).
+
 Not verified yet:
 - Nothing has run on hardware. User has RadioLib 8.0.0; 8.x uses `begin(ConfigFSK_t)` (Hz/bps integers) and `setIrqAction`, 6.x/7.x the float `begin()` and `setPacketReceivedAction` (switched on `RADIOLIB_VERSION_MAJOR` in `wheelstat_433.h`). Only the 8.x branch has been compiled.
 - LyTPMS decoder (`decodeLyTpms`) handles the sensors used with the "LYTPMS" app. Frames are 17 bytes and start with `ac 00`; the payload `p` follows.
