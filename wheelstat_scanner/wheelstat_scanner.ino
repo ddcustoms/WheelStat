@@ -1,0 +1,1484 @@
+/*
+  WheelStat display unit - BLE + 433 MHz (CC1101) TPMS receiver, alarms and serial UI.
+  Developed on an ESP32 WROOM-32; target is the Waveshare ESP32-S3-Touch-LCD-5.
+
+  Workflow (Serial Monitor, 115200 baud, newline line ending):
+    scan [sec]      listen on all enabled radios plus the repeater and list what was heard
+                    (default 5 s): radio (BLE/433), via (LOCAL/RPT), address/ID, RSSI, family
+    list            show devices found in the last scan
+    add <idx> [name]  add a device from the list to the monitored sensors
+    addmac <key> [name]  add a sensor by key: BLE MAC (aa:bb:cc:dd:ee:ff) or 433 key (433:0:a1b2c3d4)
+    name <idx> <name>    name a tyre, e.g.  name 0 Axle 1 Right   (max 24 characters, saved)
+    assign <idx> car|trailer|none   put a tyre on the car or the trailer (saved; 'caravan' = trailer)
+    radio           show radio mode and 433 MHz receiver status
+    radio ble|433|both  choose the local radios (saved);  radio profile <idx>  433 MHz profile
+    remove <idx>    remove a monitored sensor
+    sensors         show monitored sensors and their last readings
+    monitor on|off  start/stop continuous monitoring
+    limit           show alarm limits;  limit <name> <value|off> to change (saved to flash)
+                      names: high low (psi) | loss (psi/min) | temp (C) | batt (V) |
+                             signal (dBm) | lost (seconds without data);  limit default = reset
+    alarms          list active alarms;  ack [idx]  silence "sensor lost" alerts until data returns
+    repeater        show repeater status (mode, link, what it reports)
+    repeater auto|on|off  AUTO = use the paired repeater automatically when it is heard
+                          ON = expect it (warn if lost), OFF = ignore it (car-only operation)
+    repeater scan   list TPMS repeaters (from this project) currently in range
+    repeater add <idx>  pair with one from that list; repeater unpair  forget it
+    repeater mac <mac>  pair by MAC address instead
+    save            store monitored sensors in flash (also done on add/remove)
+    clear           remove all monitored sensors
+    help
+
+  Most BLE TPMS sensors advertise their data in the manufacturer data field,
+  so we just match advertisements by MAC address - no connection required.
+  If your sensors need a GATT connection instead, see the note at the bottom.
+
+  433 MHz frames are matched by profile + ID bytes (see wheelstat_433.h) and shown in hex
+  until a decoder for the sensor exists. Building without RadioLib: uncomment the line below.
+*/
+
+// #define WS_ENABLE_433 0   // uncomment to build without RadioLib (433 MHz support disabled)
+
+#include <Arduino.h>
+#include <BLEDevice.h>
+#include <BLEUtils.h>
+#include <BLEScan.h>
+#include <BLEAdvertisedDevice.h>
+#include <Preferences.h>
+#include <vector>
+#include "wheelstat_filter.h"
+#include "wheelstat_decoders.h"
+#include "wheelstat_proto.h"
+#include "wheelstat_433.h"
+#include <WiFi.h>
+#include <esp_now.h>
+#include <esp_wifi.h>
+
+// ------------------------------------------------------------------
+// Config
+// ------------------------------------------------------------------
+static const uint32_t SERIAL_BAUD      = 115200;
+static const int      DEFAULT_SCAN_SEC = 5;
+static const int      MONITOR_SCAN_SEC = 2;    // length of each scan window while monitoring
+static const size_t   MAX_FOUND        = 40;
+static const size_t   MAX_SENSORS      = 12;
+static const size_t   MAX_RAW          = 64;   // max manufacturer data bytes kept per sensor
+static const size_t   RXQ_LEN          = 32;   // repeater packets + local 433 frames waiting for loop()
+static const uint32_t STALE_MS         = 30000; // reading considered stale after this long
+static const uint32_t RPT_DUP_MS       = 500;   // repeater copy within this of what we have = same reading
+static const uint32_t REPEATER_TIMEOUT_MS = 15000; // repeater "lost" after this long without a packet (it beats every 5 s)
+static const size_t   MAX_DISCOVERED   = 6;     // repeaters remembered while scanning
+static const uint16_t BLE_SCAN_INTERVAL_MS = 100;
+static const uint16_t BLE_SCAN_WINDOW_MS   = 60; // <100% duty leaves radio time for ESP-NOW
+static const uint32_t LOST_REPEAT_MS   = 60000; // "sensor lost" alert repeats this often until acknowledged
+static const uint32_t LOSS_WINDOW_MS   = 60000; // pressure-loss rate is measured over up to this long...
+static const uint32_t LOSS_MIN_SPAN_MS = 20000; // ...but never over less than this
+static const uint32_t HIST_SPACING_MS  = 5000;  // pressure history sample spacing
+static const size_t   HIST_N           = 16;    // history samples kept per sensor
+static const float    HYST_PSI         = 0.5f;  // alarm hysteresis (stops alarms flapping at the limit)
+static const float    HYST_TEMP_C      = 2.0f;
+static const float    HYST_BATT_V      = 0.1f;
+static const float    HYST_RSSI_DB     = 3.0f;
+
+// ------------------------------------------------------------------
+// Data types
+// ------------------------------------------------------------------
+// Alarm limits. NAN = that alarm is disabled. All pressures in psi.
+struct Limits {
+  float highPsi    = 45.0f;
+  float lowPsi     = 28.0f;
+  float lossPsiMin = 3.0f;     // pressure loss rate, psi per minute
+  float highTempC  = 70.0f;
+  float lowBattV   = 2.5f;
+  float lowRssiDbm = -90.0f;   // smoothed signal strength
+  float lostSec    = 180.0f;   // sensor not heard for this long = lost
+};
+
+enum AlarmBit : uint8_t {
+  AL_HIGH_P   = 0x01,
+  AL_LOW_P    = 0x02,
+  AL_LOSS     = 0x04,
+  AL_HIGH_T   = 0x08,
+  AL_LOW_BATT = 0x10,
+  AL_LOW_SIG  = 0x20,
+  AL_SENSOR   = 0x40,   // the sensor's own alarm flag
+  AL_LOST     = 0x80,
+};
+
+struct PSample { uint32_t ms; float psi; };
+
+// Which vehicle a tyre belongs to. Saved in flash as a number: append only.
+enum Vehicle : uint8_t { VEH_NONE = 0, VEH_CAR = 1, VEH_TRAILER = 2 };
+static const size_t MAX_NAME_LEN = 24;
+
+enum Via : uint8_t { VIA_LOCAL = 0, VIA_RPT = 1 };
+
+struct FoundDevice {
+  String  addr;    // sensor key: "aa:bb:cc:dd:ee:ff" (BLE) or "433:<profile>:<id hex>"
+  uint8_t radio = WS_RADIO_BLE;   // WS_RADIO_BLE or WS_RADIO_433
+  uint8_t via   = VIA_LOCAL;      // heard directly or through the repeater (one row per path)
+  String  name;
+  int     rssi = 0;
+  String  dataHex; // manufacturer data (BLE) or whole frame (433) as hex
+  TpmsFamily family = FAM_NONE;   // family matched by the filter / 433 profile
+};
+
+// A packet waiting for loop(): local 433 frames and everything from the repeater.
+// Plain bytes, so the radio and ESP-NOW callbacks never allocate.
+struct RxItem {
+  uint8_t  radio;            // WS_RADIO_BLE or WS_RADIO_433
+  uint8_t  via;              // VIA_LOCAL or VIA_RPT
+  uint8_t  mac[6];           // BLE only
+  uint8_t  family;           // BLE only: family the repeater matched
+  uint8_t  profile;          // 433 only
+  int8_t   rssi;
+  uint32_t seenMs;           // millis() when it was actually received (repeater age subtracted)
+  uint8_t  len;
+  uint8_t  data[WS_MAX_DATA];
+};
+
+struct Sensor {
+  String   addr;             // sensor key (BLE MAC or 433 key)
+  String   label;            // user's name for the tyre, e.g. "Axle 1 Right" (max MAX_NAME_LEN)
+  uint8_t  vehicle = 0;      // Vehicle: which vehicle the tyre is on (for the display layout)
+  uint8_t  raw[MAX_RAW];
+  size_t   rawLen   = 0;
+  bool     fresh    = false;   // new raw data waiting to be decoded
+  int      rssi     = 0;
+  uint32_t lastSeen = 0;
+  bool     hasReading = false;
+  TPMSReading last;
+  TpmsFamily family = FAM_GENERIC;  // selects the decoder
+  uint32_t lastRawPrint = 0;        // rate-limits raw dumps for undecoded sensors
+  uint8_t  src = VIA_LOCAL;         // path of the latest data: VIA_LOCAL or VIA_RPT
+  // alarm tracking
+  uint8_t  alarmActive = 0;         // AlarmBit mask of alarms currently raised
+  bool     muted = false;           // "sensor lost" alerts acknowledged; cleared when valid data returns
+  uint32_t lastLostAlarm = 0;
+  float    rssiAvg = 0;
+  bool     rssiInit = false;
+  PSample  hist[HIST_N];            // pressure history for the loss-rate calculation
+  uint8_t  histCount = 0;
+  uint8_t  histHead = 0;
+};
+
+// ------------------------------------------------------------------
+// State
+// ------------------------------------------------------------------
+std::vector<FoundDevice> found;
+std::vector<Sensor>      sensors;
+BLEScan*                 pScan = nullptr;
+Preferences              prefs;
+portMUX_TYPE             mux = portMUX_INITIALIZER_UNLOCKED;
+
+volatile bool collectFound = false;  // true while doing a "scan" command
+volatile bool prefixFilter = true;   // only list devices recognised by isKnownTpmsSensor()
+bool          monitoring   = false;
+String        lineBuf;
+Limits        lim;               // alarm limits (persisted)
+uint32_t      monitorStartMs = 0; // when monitoring last started (grace period for "lost" detection)
+volatile uint8_t radioMode = WS_RADIO_BLE;   // local radios (persisted); repeater data is used either way
+
+RxItem        rxq[RXQ_LEN];      // ring buffer, guarded by mux
+size_t        rxHead = 0, rxCount = 0;
+uint32_t      rxDropped = 0;     // queue full (loop() blocked too long)
+
+// Repeater (ESP-NOW) state
+enum RepeaterMode  : uint8_t { RPT_OFF = 0, RPT_AUTO = 1, RPT_ON = 2 };
+enum RepeaterState : uint8_t { RS_DISABLED = 0, RS_UNPAIRED, RS_SEARCHING, RS_ACTIVE };
+
+struct RepeaterInfo {
+  uint8_t  mac[6]       = {0, 0, 0, 0, 0, 0};
+  bool     paired       = false;
+  uint32_t lastHeard    = 0;        // millis() of the last valid packet from the paired repeater
+  uint32_t uptimeS      = 0;
+  uint32_t forwarded    = 0;
+  uint8_t  sensorsSeen  = 0;
+  uint16_t lastTpmsAgeS = 0xFFFF;
+  uint16_t supplyMv     = 0;
+  uint8_t  flags        = 0;
+  uint8_t  radioMode    = 0;        // radios the repeater has enabled (WS_RADIO_*)
+  int8_t   rssi         = 0;        // ESP-NOW link RSSI (0 = unknown on older cores)
+  char     name[WS_NAME_LEN + 1] = {0};   // friendly name reported by the repeater
+};
+
+// A repeater heard on the air (paired or not), for "repeater scan / add"
+struct Discovered {
+  bool     used = false;
+  uint8_t  mac[6] = {0, 0, 0, 0, 0, 0};
+  char     name[WS_NAME_LEN + 1] = {0};
+  int8_t   rssi = 0;
+  uint32_t lastHeard = 0;
+};
+
+volatile RepeaterMode rptMode        = RPT_AUTO;
+RepeaterInfo          rpt;
+Discovered            seenRpt[MAX_DISCOVERED];
+
+// ------------------------------------------------------------------
+// Helpers
+// ------------------------------------------------------------------
+String toHex(const uint8_t* d, size_t n) {
+  String s;
+  char b[4];
+  for (size_t i = 0; i < n; i++) {
+    snprintf(b, sizeof(b), "%02x", d[i]);
+    s += b;
+  }
+  return s;
+}
+
+String normMac(String m) {
+  m.trim();
+  m.toLowerCase();
+  m.replace('-', ':');
+  return m;
+}
+
+bool validMac(const String& m) {
+  if (m.length() != 17) return false;
+  for (int i = 0; i < 17; i++) {
+    char c = m[i];
+    if (i % 3 == 2) { if (c != ':') return false; }
+    else if (!isxdigit((unsigned char)c)) return false;
+  }
+  return true;
+}
+
+// A sensor key is a BLE MAC or a 433 key (see wheelstat_433.h)
+bool validKey(const String& k) { return validMac(k) || rf433KeyValid(k); }
+
+TpmsFamily familyFromKey(const String& k) {
+  return isRf433Key(k) ? rf433FamilyFromKey(k) : familyFromMac(k);
+}
+
+const char* vehicleName(uint8_t v) {
+  switch (v) {
+    case VEH_CAR:     return "Car";
+    case VEH_TRAILER: return "Trailer";
+  }
+  return "-";
+}
+
+// Name as used on serial lines: "Car Axle 1 Right", or just the name if not assigned
+String sensorTitle(const Sensor& sn) {
+  if (sn.vehicle == VEH_NONE) return sn.label;
+  return String(vehicleName(sn.vehicle)) + " " + sn.label;
+}
+
+// Names are stored with '|' and ';' as separators, so those can't be used
+bool validName(const String& n) {
+  if (n.length() == 0 || n.length() > MAX_NAME_LEN || n.indexOf('|') >= 0 || n.indexOf(';') >= 0) {
+    Serial.printf("Name must be 1-%u characters and may not contain | or ;\n", (unsigned)MAX_NAME_LEN);
+    return false;
+  }
+  return true;
+}
+
+int findSensor(const String& addr) {
+  for (size_t i = 0; i < sensors.size(); i++)
+    if (sensors[i].addr == addr) return (int)i;
+  return -1;
+}
+
+// ------------------------------------------------------------------
+// Persistence: sensors stored as "key|name|familyId|vehicle;..."; filter flag stored separately.
+// Names may not contain '|' or ';' (checked by validName()).
+// ------------------------------------------------------------------
+void saveSensors() {
+  String s;
+  for (auto& sn : sensors) {
+    s += sn.addr + "|" + sn.label + "|" + String((int)sn.family) + "|" + String((int)sn.vehicle) + ";";
+  }
+  prefs.begin("wheelstat", false);
+  prefs.putString("sensors", s);
+  prefs.end();
+}
+
+void loadSensors() {
+  prefs.begin("wheelstat", true);
+  String s = prefs.getString("sensors", "");
+  prefixFilter = prefs.getBool("filter", true);
+  prefs.end();
+
+  int start = 0;
+  while (start < (int)s.length() && sensors.size() < MAX_SENSORS) {
+    int end = s.indexOf(';', start);
+    if (end < 0) break;
+    String item = s.substring(start, end);
+    int bar1 = item.indexOf('|');
+    int bar2 = (bar1 >= 0) ? item.indexOf('|', bar1 + 1) : -1;
+    int bar3 = (bar2 >= 0) ? item.indexOf('|', bar2 + 1) : -1;
+    Sensor sn;
+    sn.addr  = (bar1 >= 0) ? item.substring(0, bar1) : item;
+    sn.label = (bar1 >= 0) ? item.substring(bar1 + 1, bar2 >= 0 ? bar2 : item.length()) : "";
+    if (bar3 >= 0) {               // vehicle field added after the family field
+      int v = item.substring(bar3 + 1).toInt();
+      sn.vehicle = (v >= VEH_NONE && v <= VEH_TRAILER) ? (uint8_t)v : (uint8_t)VEH_NONE;
+    }
+    if (bar2 >= 0) {
+      sn.family = (TpmsFamily)item.substring(bar2 + 1, bar3 >= 0 ? bar3 : item.length()).toInt();
+    } else {                       // older save format without a family field
+      TpmsFamily f = familyFromKey(sn.addr);
+      sn.family = (f != FAM_NONE) ? f : FAM_GENERIC;
+    }
+    if (sn.family >= FAM_COUNT) sn.family = FAM_GENERIC;
+    if (validKey(sn.addr)) sensors.push_back(sn);
+    start = end + 1;
+  }
+}
+
+void saveFilter() {
+  prefs.begin("wheelstat", false);
+  prefs.putBool("filter", prefixFilter);
+  prefs.end();
+}
+
+void loadRepeater() {
+  prefs.begin("wheelstat", true);
+  uint8_t m = prefs.getUChar("rmode", RPT_AUTO);
+  rptMode = (m <= RPT_ON) ? (RepeaterMode)m : RPT_AUTO;
+  if (prefs.getBytesLength("rmac") == 6) {
+    prefs.getBytes("rmac", rpt.mac, 6);
+    rpt.paired = true;
+  }
+  prefs.end();
+}
+
+void saveRepeater() {
+  prefs.begin("wheelstat", false);
+  prefs.putUChar("rmode", (uint8_t)rptMode);
+  if (rpt.paired) prefs.putBytes("rmac", rpt.mac, 6);
+  else            prefs.remove("rmac");
+  prefs.end();
+}
+
+void loadRadio() {
+  prefs.begin("wheelstat", true);
+  uint8_t m = prefs.getUChar("radio", WS_RADIO_BLE) & (WS_RADIO_BLE | WS_RADIO_433);
+  uint8_t p = prefs.getUChar("rfprof", 0);
+  prefs.end();
+  radioMode = m ? m : WS_RADIO_BLE;
+  rf433SetProfile(p < RF433_PROFILE_COUNT ? p : 0);
+}
+
+void saveRadio() {
+  prefs.begin("wheelstat", false);
+  prefs.putUChar("radio", radioMode);
+  prefs.putUChar("rfprof", rf433ActiveProfile());
+  prefs.end();
+}
+
+void saveLimits() {
+  prefs.begin("wheelstat", false);
+  prefs.putBytes("limits", &lim, sizeof(lim));
+  prefs.end();
+}
+
+void loadLimits() {
+  prefs.begin("wheelstat", true);
+  if (prefs.getBytesLength("limits") == sizeof(Limits)) prefs.getBytes("limits", &lim, sizeof(lim));
+  prefs.end();
+}
+
+// ------------------------------------------------------------------
+// Found list (for "scan"): one row per sensor key and path. Takes the mux itself.
+// ------------------------------------------------------------------
+void noteFound(const String& key, uint8_t radio, uint8_t via, int rssi, TpmsFamily family,
+               const String& name, const uint8_t* data, size_t len) {
+  String hex = len ? toHex(data, len) : String();
+  portENTER_CRITICAL(&mux);
+  if (collectFound) {
+    int idx = -1;
+    for (size_t i = 0; i < found.size(); i++)
+      if (found[i].addr == key && found[i].via == via) { idx = (int)i; break; }
+    if (idx < 0 && found.size() < MAX_FOUND) {
+      FoundDevice f;
+      f.addr  = key;
+      f.radio = radio;
+      f.via   = via;
+      found.push_back(f);
+      idx = (int)found.size() - 1;
+    }
+    if (idx >= 0) {
+      found[idx].rssi = rssi;
+      if (name.length()) found[idx].name = name;
+      if (len) found[idx].dataHex = hex;
+      if (family != FAM_NONE) found[idx].family = family;
+    }
+  }
+  portEXIT_CRITICAL(&mux);
+}
+
+// ------------------------------------------------------------------
+// BLE callback - runs in the BLE task, so keep it quick
+// ------------------------------------------------------------------
+class AdvCallbacks : public BLEAdvertisedDeviceCallbacks {
+  void onResult(BLEAdvertisedDevice dev) override {
+    String addr = normMac(String(dev.getAddress().toString().c_str()));
+
+    // Manufacturer data (std::string on core 2.x, String on core 3.x - both have c_str/length)
+    uint8_t mfg[MAX_RAW];
+    size_t  mfgLen = 0;
+    if (dev.haveManufacturerData()) {
+      auto md = dev.getManufacturerData();
+      mfgLen = md.length();
+      if (mfgLen > MAX_RAW) mfgLen = MAX_RAW;
+      memcpy(mfg, (const uint8_t*)md.c_str(), mfgLen);
+    }
+
+    TpmsFamily family = FAM_NONE;
+    bool known = isKnownTpmsSensor(dev, addr, mfg, mfgLen, &family);
+
+    // 1) Collect for the device list during a "scan" command
+    if (collectFound && (!prefixFilter || known)) {
+      noteFound(addr, WS_RADIO_BLE, VIA_LOCAL, dev.getRSSI(), known ? family : FAM_NONE,
+                dev.haveName() ? String(dev.getName().c_str()) : String(), mfg, mfgLen);
+    }
+
+    // 2) Stash raw data for monitored sensors (decoded later in loop())
+    portENTER_CRITICAL(&mux);
+    int si = findSensor(addr);
+    if (si >= 0 && mfgLen > 0) {
+      Sensor& s = sensors[si];
+      memcpy(s.raw, mfg, mfgLen);
+      s.rawLen   = mfgLen;
+      s.rssi     = dev.getRSSI();
+      s.lastSeen = millis();
+      s.fresh    = true;
+      s.src      = VIA_LOCAL;   // local BLE - always read directly, whether or not a repeater is active
+    }
+
+    portEXIT_CRITICAL(&mux);
+  }
+};
+
+// ------------------------------------------------------------------
+// ESP-NOW link to the repeater
+// ------------------------------------------------------------------
+String macToStr(const uint8_t* m) {
+  char b[18];
+  snprintf(b, sizeof(b), "%02x:%02x:%02x:%02x:%02x:%02x", m[0], m[1], m[2], m[3], m[4], m[5]);
+  return String(b);
+}
+
+bool parseMacBytes(const String& str, uint8_t* out) {
+  String m = normMac(str);
+  if (!validMac(m)) return false;
+  for (int i = 0; i < 6; i++)
+    out[i] = (uint8_t)strtoul(m.substring(i * 3, i * 3 + 2).c_str(), nullptr, 16);
+  return true;
+}
+
+bool macEq(const uint8_t* a, const uint8_t* b) { return memcmp(a, b, 6) == 0; }
+
+RepeaterState repeaterState() {
+  if (rptMode == RPT_OFF) return RS_DISABLED;
+  if (!rpt.paired)        return RS_UNPAIRED;
+  if (rpt.lastHeard != 0 && millis() - rpt.lastHeard < REPEATER_TIMEOUT_MS) return RS_ACTIVE;
+  return RS_SEARCHING;
+}
+
+const char* repeaterStateName(RepeaterState st) {
+  switch (st) {
+    case RS_DISABLED:  return "DISABLED (mode OFF)";
+    case RS_UNPAIRED:  return "NOT PAIRED";
+    case RS_SEARCHING: return "SEARCHING (paired, not heard)";
+    case RS_ACTIVE:    return "ACTIVE";
+  }
+  return "?";
+}
+
+// Runs in the WiFi task - keep it short. Handles heartbeats (status) and forwarded sensor data.
+void handleNowPacket(const uint8_t* src, const uint8_t* data, int len, int rssi) {
+  if (len < (int)sizeof(WsPktHdr)) return;
+  WsPktHdr h;
+  memcpy(&h, data, sizeof(h));
+  if (!wsHdrValid(h)) return;
+
+  if (h.type == WS_PKT_HEARTBEAT) {
+    if (len < (int)sizeof(WsHeartbeat)) return;
+    WsHeartbeat hb;
+    memcpy(&hb, data, sizeof(hb));
+
+    if (hb.role != WS_ROLE_REPEATER) return;           // only TPMS repeaters from this project
+    char nm[WS_NAME_LEN + 1];
+    memcpy(nm, hb.name, WS_NAME_LEN);
+    nm[WS_NAME_LEN] = 0;
+    uint32_t now = millis();
+
+    portENTER_CRITICAL(&mux);
+    // Remember it for "repeater scan / add" (whatever the mode)
+    int di = -1, freeSlot = -1, oldest = 0;
+    uint32_t oldestAge = 0;
+    for (size_t i = 0; i < MAX_DISCOVERED; i++) {
+      if (!seenRpt[i].used) { if (freeSlot < 0) freeSlot = (int)i; continue; }
+      if (macEq(seenRpt[i].mac, src)) { di = (int)i; break; }
+      uint32_t age = now - seenRpt[i].lastHeard;
+      if (age >= oldestAge) { oldestAge = age; oldest = (int)i; }
+    }
+    if (di < 0) {
+      di = (freeSlot >= 0) ? freeSlot : oldest;
+      memset(&seenRpt[di], 0, sizeof(Discovered));
+      seenRpt[di].used = true;
+      memcpy(seenRpt[di].mac, src, 6);
+    }
+    memcpy(seenRpt[di].name, nm, WS_NAME_LEN + 1);
+    seenRpt[di].rssi      = (int8_t)rssi;
+    seenRpt[di].lastHeard = now;
+
+    // The paired repeater: record its status (ignored while mode is OFF)
+    if (rptMode != RPT_OFF && rpt.paired && macEq(rpt.mac, src)) {
+      rpt.lastHeard    = now;
+      rpt.uptimeS      = hb.uptimeS;
+      rpt.forwarded    = hb.forwarded;
+      rpt.sensorsSeen  = hb.sensorsSeen;
+      rpt.lastTpmsAgeS = hb.lastTpmsAgeS;
+      rpt.supplyMv     = hb.supplyMv;
+      rpt.flags        = hb.flags;
+      rpt.radioMode    = hb.radioMode;
+      rpt.rssi         = (int8_t)rssi;
+      memcpy(rpt.name, nm, WS_NAME_LEN + 1);
+    }
+    portEXIT_CRITICAL(&mux);
+  }
+  else if (h.type == WS_PKT_SENSOR || h.type == WS_PKT_RF433) {
+    // Forwarded BLE advert or 433 frame: queue it for loop(), which updates the sensors
+    // and the scan list (no String work here)
+    RxItem it;
+    memset(&it, 0, sizeof(it));
+    uint32_t ageMs;
+    if (h.type == WS_PKT_SENSOR) {
+      const size_t hdrLen = offsetof(WsSensorPkt, data);
+      if (len < (int)hdrLen) return;
+      WsSensorPkt sp;
+      memset(&sp, 0, sizeof(sp));
+      memcpy(&sp, data, ((size_t)len < sizeof(sp)) ? (size_t)len : sizeof(sp));
+      if (sp.len == 0 || sp.len > WS_MAX_DATA || (size_t)len < hdrLen + sp.len) return;
+      it.radio  = WS_RADIO_BLE;
+      memcpy(it.mac, sp.mac, 6);
+      it.family = sp.family;
+      it.rssi   = sp.rssi;
+      it.len    = sp.len;
+      memcpy(it.data, sp.data, sp.len);
+      ageMs     = sp.ageMs;
+    } else {
+      const size_t hdrLen = offsetof(WsRf433Pkt, data);
+      if (len < (int)hdrLen) return;
+      WsRf433Pkt rp;
+      memset(&rp, 0, sizeof(rp));
+      memcpy(&rp, data, ((size_t)len < sizeof(rp)) ? (size_t)len : sizeof(rp));
+      if (rp.len == 0 || rp.len > WS_MAX_DATA || (size_t)len < hdrLen + rp.len) return;
+      it.radio   = WS_RADIO_433;
+      it.profile = rp.profile;
+      it.rssi    = rp.rssi;
+      it.len     = rp.len;
+      memcpy(it.data, rp.data, rp.len);
+      ageMs      = rp.ageMs;
+    }
+    it.via = VIA_RPT;
+    uint32_t now = millis();
+    if (ageMs >= now) return;                            // heard before this unit booted: its true time can't be shown
+    it.seenMs = now - ageMs;                             // when the repeater actually heard it
+
+    portENTER_CRITICAL(&mux);
+    if (rptMode != RPT_OFF && rpt.paired && macEq(rpt.mac, src)) {
+      rpt.lastHeard = now;                               // sensor traffic also proves the link is alive
+      rxPushLocked(it);
+    }
+    portEXIT_CRITICAL(&mux);
+  }
+}
+
+// Receive queue. rxPushLocked/rxPop must be called with the mux held.
+void rxPushLocked(const RxItem& it) {
+  if (rxCount >= RXQ_LEN) { rxDropped++; return; }
+  rxq[(rxHead + rxCount) % RXQ_LEN] = it;
+  rxCount++;
+}
+
+bool rxPop(RxItem& it) {
+  bool ok = false;
+  portENTER_CRITICAL(&mux);
+  if (rxCount) {
+    it = rxq[rxHead];
+    rxHead = (rxHead + 1) % RXQ_LEN;
+    rxCount--;
+    ok = true;
+  }
+  portEXIT_CRITICAL(&mux);
+  return ok;
+}
+
+// Local CC1101 frame - runs in the radio task
+void onLocalRf433(uint8_t profile, const uint8_t* data, uint8_t len, int8_t rssi) {
+  RxItem it;
+  memset(&it, 0, sizeof(it));
+  it.radio   = WS_RADIO_433;
+  it.via     = VIA_LOCAL;
+  it.profile = profile;
+  it.rssi    = rssi;
+  it.seenMs  = millis();
+  it.len     = (len > WS_MAX_DATA) ? WS_MAX_DATA : len;
+  memcpy(it.data, data, it.len);
+  portENTER_CRITICAL(&mux);
+  rxPushLocked(it);
+  portEXIT_CRITICAL(&mux);
+}
+
+// One queued packet -> scan list + sensor table. Local and repeater, BLE and 433 all land here.
+void ingestRx(const RxItem& it) {
+  String key;
+  TpmsFamily fam;
+  if (it.radio == WS_RADIO_433) {
+    key = rf433Key(it.profile, it.data, it.len);
+    if (!key.length()) return;                           // unknown profile or frame too short for an ID
+    fam = RF433_PROFILES[it.profile].family;
+  } else {
+    key = macToStr(it.mac);
+    fam = (it.family > FAM_NONE && it.family < FAM_COUNT) ? (TpmsFamily)it.family : familyFromMac(key);
+  }
+
+  noteFound(key, it.radio, it.via, it.rssi, fam, String(), it.data, it.len);
+
+  portENTER_CRITICAL(&mux);
+  int si = findSensor(key);
+  if (si >= 0) {
+    Sensor& s = sensors[si];
+    // Repeater data only if newer than what we already have, so a direct in-car reception
+    // is never overwritten by older data. The repeater re-sends each reading every 10 s; a
+    // copy we already have comes back with the same time give or take link jitter, so it
+    // must be RPT_DUP_MS newer to count. Local frames are always taken.
+    if (it.via == VIA_LOCAL || s.lastSeen == 0 || (int32_t)(it.seenMs - s.lastSeen) > (int32_t)RPT_DUP_MS) {
+      memcpy(s.raw, it.data, it.len);
+      s.rawLen   = it.len;
+      s.rssi     = it.rssi;
+      s.lastSeen = it.seenMs;
+      s.fresh    = true;
+      s.src      = it.via;
+    }
+  }
+  portEXIT_CRITICAL(&mux);
+}
+
+void serviceRx() {
+  RxItem it;
+  while (rxPop(it)) ingestRx(it);
+}
+
+// The receive callback signature differs between arduino-esp32 core 2.x and 3.x
+#if ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
+void onNowRecv(const esp_now_recv_info_t* info, const uint8_t* data, int len) {
+  handleNowPacket(info->src_addr, data, len, info->rx_ctrl ? info->rx_ctrl->rssi : 0);
+}
+#else
+void onNowRecv(const uint8_t* mac, const uint8_t* data, int len) {
+  handleNowPacket(mac, data, len, 0);
+}
+#endif
+
+bool startEspNow() {
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect();
+  esp_wifi_set_channel(WS_NOW_CHANNEL, WIFI_SECOND_CHAN_NONE);
+  if (esp_now_init() != ESP_OK) {
+    Serial.println("ESP-NOW init failed - repeater support unavailable");
+    return false;
+  }
+  esp_now_register_recv_cb(onNowRecv);
+  Serial.printf("ESP-NOW ready (channel %d, net id 0x%02X)\n", WS_NOW_CHANNEL, WS_NOW_NET_ID);
+  return true;
+}
+
+void printDiscovered() {
+  Discovered d[MAX_DISCOVERED];
+  uint8_t pairedMac[6];
+  bool paired;
+  portENTER_CRITICAL(&mux);
+  memcpy(d, seenRpt, sizeof(d));
+  memcpy(pairedMac, rpt.mac, 6);
+  paired = rpt.paired;
+  portEXIT_CRITICAL(&mux);
+
+  bool any = false;
+  uint32_t now = millis();
+  for (size_t i = 0; i < MAX_DISCOVERED; i++) {
+    if (!d[i].used) continue;
+    if (!any) Serial.println("Idx  MAC                Name          RSSI   Heard");
+    any = true;
+    char rs[8];
+    if (d[i].rssi != 0) snprintf(rs, sizeof(rs), "%d", d[i].rssi); else snprintf(rs, sizeof(rs), "n/a");
+    Serial.printf("%-4u %s  %-12s  %-5s  %lus ago%s\n", (unsigned)i, macToStr(d[i].mac).c_str(),
+                  d[i].name[0] ? d[i].name : "(unnamed)", rs, (unsigned long)((now - d[i].lastHeard) / 1000),
+                  (paired && macEq(d[i].mac, pairedMac)) ? "  [paired]" : "");
+  }
+  if (!any) Serial.println("No TPMS repeaters heard. Is it powered, and are channel and net id the same on both units?");
+  else      Serial.println("Use: repeater add <idx>");
+}
+
+void printRepeater() {
+  RepeaterInfo r;
+  RepeaterMode m;
+  portENTER_CRITICAL(&mux);
+  r = rpt; m = rptMode;
+  portEXIT_CRITICAL(&mux);
+
+  Serial.printf("Repeater mode : %s\n", m == RPT_OFF ? "OFF" : (m == RPT_AUTO ? "AUTO" : "ON"));
+  Serial.printf("Repeater state: %s\n", repeaterStateName(repeaterState()));
+  Serial.printf("Paired MAC    : %s\n", r.paired ? macToStr(r.mac).c_str() : "(none)");
+  if (r.paired && r.name[0]) Serial.printf("Repeater name : %s\n", r.name);
+  if (r.paired && r.lastHeard != 0) {
+    Serial.printf("Last heard    : %lu s ago", (unsigned long)((millis() - r.lastHeard) / 1000));
+    if (r.rssi != 0) Serial.printf(" (link %d dBm)", r.rssi);
+    Serial.println();
+    Serial.printf("Repeater up   : %lu s, forwarded %lu packets\n",
+                  (unsigned long)r.uptimeS, (unsigned long)r.forwarded);
+    Serial.printf("Repeater radio: %s  (BLE %s, 433 %s)\n", wsRadioModeName(r.radioMode),
+                  !(r.radioMode & WS_RADIO_BLE) ? "off" : ((r.flags & WS_FLAG_BLE_OK) ? "OK" : "FAULT"),
+                  !(r.radioMode & WS_RADIO_433) ? "off" : ((r.flags & WS_FLAG_RF433_OK) ? "OK" : "NOT RUNNING"));
+    if (r.lastTpmsAgeS == 0xFFFF) Serial.printf("TPMS heard    : %u sensor(s) in last 60 s, no adverts yet\n", r.sensorsSeen);
+    else Serial.printf("TPMS heard    : %u sensor(s) in last 60 s, newest %u s ago\n", r.sensorsSeen, r.lastTpmsAgeS);
+    if (r.supplyMv) Serial.printf("Repeater supply: %.2f V\n", r.supplyMv / 1000.0f);
+  }
+}
+
+void repeaterCommand(String rest) {
+  String sub = nextWord(rest);
+  sub.toLowerCase();
+
+  if (sub.length() == 0) { printRepeater(); return; }
+
+  if (sub == "off") {
+    rptMode = RPT_OFF; saveRepeater();
+    Serial.println("Repeater OFF - standalone: only sensors in range of this unit are read.");
+  } else if (sub == "auto") {
+    rptMode = RPT_AUTO; saveRepeater();
+    Serial.println("Repeater AUTO - will be used automatically whenever the paired repeater is heard.");
+  } else if (sub == "on") {
+    rptMode = RPT_ON; saveRepeater();
+    Serial.println("Repeater ON - a warning is shown if the repeater is not heard.");
+  } else if (sub == "scan" || sub == "list") {
+    if (sub == "scan") {
+      int sec = rest.length() ? rest.toInt() : 7;      // repeaters beat every 5 s
+      if (sec < 2 || sec > 30) sec = 7;
+      portENTER_CRITICAL(&mux);
+      memset(seenRpt, 0, sizeof(seenRpt));
+      portEXIT_CRITICAL(&mux);
+      Serial.printf("Listening for repeaters for %d s...\n", sec);
+      uint32_t t0 = millis();
+      while (millis() - t0 < (uint32_t)sec * 1000) delay(20);   // ESP-NOW callbacks keep running
+    }
+    printDiscovered();
+  } else if (sub == "add") {
+    Discovered d;
+    bool ok = false;
+    int idx = rest.toInt();
+    if (rest.length() > 0 && idx >= 0 && idx < (int)MAX_DISCOVERED) {
+      portENTER_CRITICAL(&mux);
+      if (seenRpt[idx].used) { d = seenRpt[idx]; ok = true; }
+      portEXIT_CRITICAL(&mux);
+    }
+    if (!ok) { Serial.println("Bad index - run 'repeater scan' first."); return; }
+    if (rptMode == RPT_OFF) { rptMode = RPT_AUTO; Serial.println("Mode set to AUTO (pairing needs the repeater enabled)."); }
+    portENTER_CRITICAL(&mux);
+    memcpy(rpt.mac, d.mac, 6);
+    memcpy(rpt.name, d.name, WS_NAME_LEN + 1);
+    rpt.paired = true;
+    rpt.lastHeard = d.lastHeard;     // it was just heard, so it shows ACTIVE straight away
+    portEXIT_CRITICAL(&mux);
+    saveRepeater();
+    Serial.printf("Paired with %s (%s)\n", d.name[0] ? d.name : "unnamed", macToStr(d.mac).c_str());
+  } else if (sub == "unpair") {
+    portENTER_CRITICAL(&mux);
+    rpt.paired = false; rpt.lastHeard = 0; memset(rpt.mac, 0, 6); rpt.name[0] = 0;
+    portEXIT_CRITICAL(&mux);
+    saveRepeater();
+    Serial.println("Repeater forgotten.");
+  } else if (sub == "mac") {
+    uint8_t m[6];
+    if (!parseMacBytes(rest, m)) { Serial.println("Bad MAC. Use aa:bb:cc:dd:ee:ff"); return; }
+    portENTER_CRITICAL(&mux);
+    memcpy(rpt.mac, m, 6); rpt.paired = true; rpt.lastHeard = 0; rpt.name[0] = 0;
+    portEXIT_CRITICAL(&mux);
+    saveRepeater();
+    Serial.printf("Paired with %s\n", macToStr(m).c_str());
+  } else {
+    Serial.println("Usage: repeater [auto|on|off|scan|add <idx>|unpair|mac <mac>]");
+  }
+}
+
+// Called from loop(): saves a new pairing, and announces the repeater appearing/disappearing
+void serviceRepeater() {
+  static RepeaterState last = RS_DISABLED;
+  RepeaterState now = repeaterState();
+  if (now != last) {
+    if (now == RS_ACTIVE) {
+      Serial.printf("Repeater %s detected - repeater mode ACTIVE (in-car sensors still read locally)\n",
+                    macToStr(rpt.mac).c_str());
+    } else if (last == RS_ACTIVE && now != RS_DISABLED) {
+      if (rptMode == RPT_ON) Serial.println("WARNING: repeater lost (mode ON)");
+      else                   Serial.println("Repeater not heard - running standalone");
+    }
+    last = now;
+  }
+}
+
+// ------------------------------------------------------------------
+// Scanning
+// ------------------------------------------------------------------
+void runScan(int seconds) {
+  pScan->start(seconds, false);   // blocking
+  pScan->clearResults();          // free the library's internal result store
+}
+
+// Listens on every enabled local radio plus the repeater. BLE scans in 1 s slices so queued
+// 433 frames and repeater packets are taken in between.
+void doScanCommand(int seconds) {
+  serviceRx();                     // older queued packets belong to before the scan
+  portENTER_CRITICAL(&mux);
+  found.clear();
+  collectFound = true;
+  portEXIT_CRITICAL(&mux);
+
+  uint8_t m = radioMode;
+  bool rptOn = rptMode != RPT_OFF && rpt.paired;
+  Serial.printf("Scanning for %d s (local %s%s%s)...\n", seconds, wsRadioModeName(m),
+                (m & WS_RADIO_433) && !rf433Ok() ? " - 433 receiver not running, see 'radio'" : "",
+                rptOn ? " + repeater" : "");
+  uint32_t t0 = millis();
+  while (millis() - t0 < (uint32_t)seconds * 1000) {
+    if (m & WS_RADIO_BLE) runScan(1);
+    else                  delay(50);
+    serviceRx();
+  }
+
+  portENTER_CRITICAL(&mux);
+  collectFound = false;
+  portEXIT_CRITICAL(&mux);
+
+  printFound();
+}
+
+void printFound() {
+  if (found.empty()) { Serial.println("No devices found."); return; }
+  Serial.println("Idx  Radio Via    Address / ID            RSSI  Family           Name / Data");
+  for (size_t i = 0; i < found.size(); i++) {
+    const FoundDevice& f = found[i];
+    bool is433 = f.radio == WS_RADIO_433;
+    Serial.printf("%-4u %-5s %-6s %-22s  %4d  %-16s %s%s%s\n", (unsigned)i, is433 ? "433" : "BLE",
+                  f.via == VIA_RPT ? "RPT" : "LOCAL", f.addr.c_str(), f.rssi, familyName(f.family),
+                  f.name.length() ? f.name.c_str() : (is433 ? "" : "(no name)"),
+                  f.dataHex.length() ? (is433 ? "data=" : "  mfg=") : "",
+                  f.dataHex.c_str());
+  }
+  Serial.println("Use: add <idx> [name]");
+}
+
+// ------------------------------------------------------------------
+// Sensor management
+// ------------------------------------------------------------------
+void addSensor(const String& addr, const String& label, TpmsFamily family) {
+  if (findSensor(addr) >= 0) { Serial.println("Already monitoring that sensor."); return; }
+  if (sensors.size() >= MAX_SENSORS) { Serial.println("Sensor list full."); return; }
+  if (label.length() && !validName(label)) return;
+  Sensor s;
+  s.addr  = addr;
+  s.family = (family != FAM_NONE) ? family : FAM_GENERIC;
+  s.label = label.length() ? label : ("S" + String(sensors.size() + 1));
+  portENTER_CRITICAL(&mux);
+  sensors.push_back(s);
+  portEXIT_CRITICAL(&mux);
+  saveSensors();
+  Serial.printf("Added [%u] %s as '%s' (%s). Set it up with: name %u <name>  and  assign %u car|trailer\n",
+                (unsigned)(sensors.size() - 1), addr.c_str(), s.label.c_str(), familyName(s.family),
+                (unsigned)(sensors.size() - 1), (unsigned)(sensors.size() - 1));
+}
+
+// Index argument for name/assign; -1 (and a message) if missing or out of range
+int sensorIndexArg(String& rest) {
+  String w = nextWord(rest);
+  if (w.length() == 0 || !isDigit(w[0]) || w.toInt() >= (int)sensors.size()) {
+    Serial.println("Bad sensor index - see 'sensors'.");
+    return -1;
+  }
+  return w.toInt();
+}
+
+// Warn (but allow) two tyres with the same name on the same vehicle
+void checkDuplicateName(int idx) {
+  for (size_t i = 0; i < sensors.size(); i++) {
+    if ((int)i == idx) continue;
+    if (sensors[i].vehicle == sensors[idx].vehicle && sensors[i].label.equalsIgnoreCase(sensors[idx].label))
+      Serial.printf("Warning: sensor [%u] already has this name on this vehicle.\n", (unsigned)i);
+  }
+}
+
+// name <idx> <name...>   e.g. name 0 Axle 1 Right
+void nameCommand(String rest) {
+  int idx = sensorIndexArg(rest);
+  if (idx < 0) return;
+  rest.trim();
+  if (!validName(rest)) return;
+  sensors[idx].label = rest;     // only loop() reads label: no mux needed
+  saveSensors();
+  Serial.printf("[%d] %s is now '%s'\n", idx, sensors[idx].addr.c_str(), sensorTitle(sensors[idx]).c_str());
+  checkDuplicateName(idx);
+}
+
+// assign <idx> car|trailer|none
+void assignCommand(String rest) {
+  int idx = sensorIndexArg(rest);
+  if (idx < 0) return;
+  rest.trim();
+  rest.toLowerCase();
+  uint8_t v;
+  if      (rest == "car")     v = VEH_CAR;
+  else if (rest == "trailer" || rest == "caravan") v = VEH_TRAILER;
+  else if (rest == "none")    v = VEH_NONE;
+  else { Serial.println("Usage: assign <idx> car|trailer|none"); return; }
+  sensors[idx].vehicle = v;
+  saveSensors();
+  Serial.printf("[%d] '%s' assigned to %s\n", idx, sensors[idx].label.c_str(),
+                v == VEH_NONE ? "no vehicle" : vehicleName(v));
+  checkDuplicateName(idx);
+}
+
+void removeSensor(int idx) {
+  if (idx < 0 || idx >= (int)sensors.size()) { Serial.println("Bad index."); return; }
+  portENTER_CRITICAL(&mux);
+  sensors.erase(sensors.begin() + idx);
+  portEXIT_CRITICAL(&mux);
+  saveSensors();
+  Serial.println("Removed.");
+}
+
+// ------------------------------------------------------------------
+// Alarms
+// ------------------------------------------------------------------
+// Path + radio tag for serial lines, e.g. "[LOCAL BLE]", "[RPT 433]"
+const char* srcTag(uint8_t src, const Sensor& sn) {
+  bool is433 = isRf433Key(sn.addr);
+  if (src == VIA_RPT) return is433 ? "[RPT 433]" : "[RPT BLE]";
+  return is433 ? "[LOCAL 433]" : "[LOCAL BLE]";
+}
+
+// Tag for the path the sensor was last heard on ("[NONE]" if never heard)
+const char* srcTagFor(const Sensor& sn) { return sn.lastSeen ? srcTag(sn.src, sn) : "[NONE]"; }
+
+const char* alarmName(uint8_t bit) {
+  switch (bit) {
+    case AL_HIGH_P:   return "HIGH PRESSURE";
+    case AL_LOW_P:    return "LOW PRESSURE";
+    case AL_LOSS:     return "FAST PRESSURE LOSS";
+    case AL_HIGH_T:   return "HIGH TEMPERATURE";
+    case AL_LOW_BATT: return "LOW BATTERY";
+    case AL_LOW_SIG:  return "LOW SIGNAL";
+    case AL_SENSOR:   return "SENSOR ALARM FLAG";
+    case AL_LOST:     return "SIGNAL LOST";
+  }
+  return "?";
+}
+
+String alarmList(uint8_t mask) {
+  String out;
+  for (uint8_t b = 1; b != 0; b <<= 1) {
+    if (mask & b) { if (out.length()) out += ", "; out += alarmName(b); }
+  }
+  return out;
+}
+
+// Raise/clear one alarm on a state change and report it on serial
+void applyAlarm(Sensor& sn, uint8_t bit, bool on, uint8_t src, const char* detail) {
+  bool was = (sn.alarmActive & bit) != 0;
+  if (on && !was) {
+    sn.alarmActive |= bit;
+    Serial.printf("%s ALARM %s %s: %s\n", srcTag(src, sn), sensorTitle(sn).c_str(), alarmName(bit), detail);
+  } else if (!on && was) {
+    sn.alarmActive &= (uint8_t)~bit;
+    Serial.printf("%s CLEARED %s %s\n", srcTag(src, sn), sensorTitle(sn).c_str(), alarmName(bit));
+  }
+}
+
+// Pressure loss in psi/min (positive = losing pressure): the highest rate seen against any
+// history sample between LOSS_MIN_SPAN_MS and LOSS_WINDOW_MS old, so a new leak is caught
+// as soon as there are LOSS_MIN_SPAN_MS of data. NAN until then.
+// (Pressure also changes with temperature, so keep the limit well above normal heating/cooling drift.)
+float lossRate(const Sensor& sn, uint32_t now, float psi) {
+  bool found = false;
+  float best = 0;
+  for (uint8_t k = 0; k < sn.histCount; k++) {
+    uint32_t age = now - sn.hist[k].ms;
+    if (age > LOSS_WINDOW_MS || age < LOSS_MIN_SPAN_MS) continue;
+    float rate = (sn.hist[k].psi - psi) / ((float)age / 60000.0f);
+    if (!found || rate > best) { best = rate; found = true; }
+  }
+  return found ? best : NAN;
+}
+
+void addHistory(Sensor& sn, uint32_t now, float psi) {
+  if (sn.histCount > 0) {
+    uint8_t lastIdx = (uint8_t)((sn.histHead + HIST_N - 1) % HIST_N);
+    if (now - sn.hist[lastIdx].ms < HIST_SPACING_MS) return;
+  }
+  sn.hist[sn.histHead].ms  = now;
+  sn.hist[sn.histHead].psi = psi;
+  sn.histHead = (uint8_t)((sn.histHead + 1) % HIST_N);
+  if (sn.histCount < HIST_N) sn.histCount++;
+}
+
+// Evaluate every limit against a freshly decoded reading (with hysteresis)
+void evalAlarms(Sensor& sn, const TPMSReading& r, uint8_t src, uint32_t seenAt, int rssi) {
+  // smoothed RSSI so a single weak packet does not raise an alarm
+  if (!sn.rssiInit) { sn.rssiAvg = (float)rssi; sn.rssiInit = true; }
+  else              sn.rssiAvg = 0.7f * sn.rssiAvg + 0.3f * (float)rssi;
+
+  float psi  = r.pressurePsi;
+  float rate = lossRate(sn, seenAt, psi);
+  addHistory(sn, seenAt, psi);
+
+  char d[96];
+  bool on;
+
+  on = (sn.alarmActive & AL_HIGH_P) ? (psi >= lim.highPsi - HYST_PSI) : (psi > lim.highPsi);
+  snprintf(d, sizeof(d), "%.1f psi (limit %.1f psi)", psi, lim.highPsi);
+  applyAlarm(sn, AL_HIGH_P, on, src, d);
+
+  on = (sn.alarmActive & AL_LOW_P) ? (psi <= lim.lowPsi + HYST_PSI) : (psi < lim.lowPsi);
+  snprintf(d, sizeof(d), "%.1f psi (limit %.1f psi)", psi, lim.lowPsi);
+  applyAlarm(sn, AL_LOW_P, on, src, d);
+
+  if (!isnan(rate)) {
+    on = (sn.alarmActive & AL_LOSS) ? (rate >= lim.lossPsiMin * 0.5f) : (rate > lim.lossPsiMin);
+    snprintf(d, sizeof(d), "losing %.1f psi/min (limit %.1f psi/min)", rate, lim.lossPsiMin);
+    applyAlarm(sn, AL_LOSS, on, src, d);
+  }
+
+  on = (sn.alarmActive & AL_HIGH_T) ? ((float)r.tempC >= lim.highTempC - HYST_TEMP_C) : ((float)r.tempC > lim.highTempC);
+  snprintf(d, sizeof(d), "%d C (limit %.0f C)", r.tempC, lim.highTempC);
+  applyAlarm(sn, AL_HIGH_T, on, src, d);
+
+  bool lbEnabled = !isnan(lim.lowBattV);
+  bool lowNow    = lbEnabled && (r.lowBatt || r.batteryV < lim.lowBattV);
+  bool lowKeep   = lbEnabled && (r.lowBatt || r.batteryV <= lim.lowBattV + HYST_BATT_V);
+  on = (sn.alarmActive & AL_LOW_BATT) ? lowKeep : lowNow;
+  if (r.lowBatt && isnan(r.batteryV)) snprintf(d, sizeof(d), "sensor reports low battery");
+  else if (r.lowBatt) snprintf(d, sizeof(d), "sensor reports low battery (%.1f V)", r.batteryV);
+  else                snprintf(d, sizeof(d), "%.1f V (limit %.1f V)", r.batteryV, lim.lowBattV);
+  applyAlarm(sn, AL_LOW_BATT, on, src, d);
+
+  on = (sn.alarmActive & AL_LOW_SIG) ? (sn.rssiAvg <= lim.lowRssiDbm + HYST_RSSI_DB) : (sn.rssiAvg < lim.lowRssiDbm);
+  snprintf(d, sizeof(d), "%.0f dBm average (limit %.0f dBm)", sn.rssiAvg, lim.lowRssiDbm);
+  applyAlarm(sn, AL_LOW_SIG, on, src, d);
+
+  applyAlarm(sn, AL_SENSOR, r.alarm, src, "sensor's own alarm flag is set");
+}
+
+void printLost(const Sensor& sn, uint32_t ageSec, bool reminder) {
+  Serial.printf("%s ALARM %s SIGNAL LOST: not heard for %lu s%s - type 'ack' to silence\n",
+                srcTagFor(sn), sensorTitle(sn).c_str(), (unsigned long)ageSec, reminder ? " [reminder]" : "");
+}
+
+// "Sensor lost" detection + 60 s reminders. Runs from loop(); only while monitoring.
+void serviceAlarms() {
+  if (!monitoring || isnan(lim.lostSec)) return;
+  uint32_t now    = millis();
+  uint32_t lostMs = (uint32_t)(lim.lostSec * 1000.0f);
+
+  for (size_t i = 0; i < sensors.size(); i++) {
+    Sensor& sn = sensors[i];
+    uint32_t ref = sn.lastSeen;                                       // when it was last heard...
+    if (ref == 0 || (int32_t)(monitorStartMs - ref) > 0) ref = monitorStartMs;   // ...or since monitoring started
+    bool lost = (now - ref) > lostMs;
+    bool was  = (sn.alarmActive & AL_LOST) != 0;
+
+    if (lost && !was) {
+      sn.alarmActive |= AL_LOST;
+      sn.lastLostAlarm = now;
+      printLost(sn, (now - ref) / 1000, false);
+    } else if (lost && was) {
+      if (!sn.muted && now - sn.lastLostAlarm >= LOST_REPEAT_MS) {
+        sn.lastLostAlarm = now;
+        printLost(sn, (now - ref) / 1000, true);
+      }
+    } else if (!lost && was) {
+      sn.alarmActive &= (uint8_t)~AL_LOST;
+      sn.muted = false;
+      Serial.printf("%s CLEARED %s SIGNAL LOST: data received again\n", srcTagFor(sn), sensorTitle(sn).c_str());
+    }
+  }
+}
+
+void ackCommand(String rest) {
+  rest.trim();
+  int only = -1;
+  if (rest.length()) {
+    if (!isDigit(rest[0]) || rest.toInt() >= (int)sensors.size()) { Serial.println("Bad sensor index."); return; }
+    only = rest.toInt();
+  }
+  int n = 0;
+  for (size_t i = 0; i < sensors.size(); i++) {
+    if (only >= 0 && (int)i != only) continue;
+    Sensor& sn = sensors[i];
+    if ((sn.alarmActive & AL_LOST) && !sn.muted) {
+      sn.muted = true;
+      n++;
+      Serial.printf("Acknowledged %s - muted until data is received again\n", sensorTitle(sn).c_str());
+    }
+  }
+  if (!n) Serial.println("No unacknowledged sensor-lost alerts.");
+}
+
+void printAlarms() {
+  bool any = false;
+  for (size_t i = 0; i < sensors.size(); i++) {
+    Sensor& sn = sensors[i];
+    if (!sn.alarmActive) continue;
+    any = true;
+    Serial.printf("[%u] %-8s %s%s\n", (unsigned)i, sensorTitle(sn).c_str(), alarmList(sn.alarmActive).c_str(),
+                  sn.muted ? "  [MUTED]" : "");
+  }
+  if (!any) Serial.println("No active alarms.");
+}
+
+void printLimit(const char* name, float v, const char* unit) {
+  if (isnan(v)) Serial.printf("  %-7s off\n", name);
+  else          Serial.printf("  %-7s %.1f %s\n", name, v, unit);
+}
+
+void printLimits() {
+  Serial.println("Alarm limits (set with: limit <name> <value|off>)");
+  printLimit("high",   lim.highPsi,    "psi");
+  printLimit("low",    lim.lowPsi,     "psi");
+  printLimit("loss",   lim.lossPsiMin, "psi/min");
+  printLimit("temp",   lim.highTempC,  "C");
+  printLimit("batt",   lim.lowBattV,   "V");
+  printLimit("signal", lim.lowRssiDbm, "dBm");
+  printLimit("lost",   lim.lostSec,    "s without data");
+}
+
+bool looksNumeric(const String& v) {
+  bool digit = false;
+  for (size_t i = 0; i < v.length(); i++) {
+    char c = v[i];
+    if (isDigit(c)) digit = true;
+    else if (!((c == '-' || c == '+') && i == 0) && c != '.') return false;
+  }
+  return digit;
+}
+
+void limitCommand(String rest) {
+  String name = nextWord(rest);
+  name.toLowerCase();
+  if (name.length() == 0) { printLimits(); return; }
+  if (name == "default") { lim = Limits(); saveLimits(); Serial.println("Limits reset to defaults."); printLimits(); return; }
+
+  float* target = nullptr;
+  const char* unit = "";
+  if      (name == "high")   { target = &lim.highPsi;    unit = "psi"; }
+  else if (name == "low")    { target = &lim.lowPsi;     unit = "psi"; }
+  else if (name == "loss")   { target = &lim.lossPsiMin; unit = "psi/min"; }
+  else if (name == "temp")   { target = &lim.highTempC;  unit = "C"; }
+  else if (name == "batt")   { target = &lim.lowBattV;   unit = "V"; }
+  else if (name == "signal") { target = &lim.lowRssiDbm; unit = "dBm"; }
+  else if (name == "lost")   { target = &lim.lostSec;    unit = "s"; }
+  else { Serial.println("Usage: limit [high|low|loss|temp|batt|signal|lost|default] [value|off]"); return; }
+
+  String v = rest;
+  v.trim();
+  v.toLowerCase();
+  if (v.length() == 0) { printLimits(); return; }
+
+  float val;
+  if (v == "off") {
+    val = NAN;
+  } else {
+    if (!looksNumeric(v)) { Serial.println("Value must be a number or 'off'."); return; }
+    val = v.toFloat();
+    if (name == "signal" && val > 0)   { Serial.println("Signal limit is in dBm and must be negative, e.g. -90."); return; }
+    if (name == "lost" && val < 10)    { Serial.println("Lost timeout must be at least 10 s."); return; }
+    if (name != "signal" && val < 0)   { Serial.println("Value must not be negative."); return; }
+  }
+
+  *target = val;
+  saveLimits();
+  if (isnan(val)) Serial.printf("%s alarm disabled.\n", name.c_str());
+  else            Serial.printf("%s limit set to %.1f %s\n", name.c_str(), val, unit);
+
+  if (!isnan(lim.lowPsi) && !isnan(lim.highPsi) && lim.lowPsi >= lim.highPsi)
+    Serial.println("Warning: low pressure limit is not below the high pressure limit.");
+
+  if (name == "lost" && isnan(val)) {        // lost-sensor alerts disabled: drop any that are raised
+    for (auto& sn : sensors) { sn.alarmActive &= (uint8_t)~AL_LOST; sn.muted = false; }
+  }
+}
+
+// ------------------------------------------------------------------
+// Sensor list
+// ------------------------------------------------------------------
+void printSensors() {
+  if (sensors.empty()) { Serial.println("No sensors selected."); return; }
+  uint32_t now = millis();
+  // Grouped by vehicle (car, trailer, then unassigned); [idx] stays the index for other commands.
+  // age = time since the sensor itself was last heard (via the repeater too), not since the last packet.
+  static const uint8_t ORDER[] = { VEH_CAR, VEH_TRAILER, VEH_NONE };
+  for (uint8_t v : ORDER) {
+    bool header = false;
+    for (size_t i = 0; i < sensors.size(); i++) {
+      Sensor& s = sensors[i];
+      if (s.vehicle != v) continue;
+      if (!header) { Serial.printf("%s:\n", v == VEH_NONE ? "Not assigned (use: assign <idx> car|trailer)" : vehicleName(v)); header = true; }
+      Serial.printf("  [%u] %-*s %-22s %-16s ", (unsigned)i, (int)MAX_NAME_LEN, s.label.c_str(), s.addr.c_str(),
+                    familyName(s.family));
+      if (s.lastSeen == 0) {
+        Serial.print("not seen yet");
+      } else {
+        uint32_t age = now - s.lastSeen;
+        Serial.printf("%s rssi=%d age=%lus%s  ", srcTag(s.src, s), s.rssi, (unsigned long)(age / 1000), age > STALE_MS ? " (STALE)" : "");
+        if (s.hasReading) Serial.print(describe(s.last));
+        else              Serial.printf("raw=%s (not decoded)", toHex(s.raw, s.rawLen).c_str());
+      }
+      if (s.alarmActive) Serial.printf("  ALERTS: %s", alarmList(s.alarmActive).c_str());
+      if (s.muted)       Serial.print("  [MUTED]");
+      Serial.println();
+    }
+  }
+}
+
+// Decode any sensors that received fresh data (done outside the BLE callback)
+void processFresh(bool print) {
+  for (size_t i = 0; i < sensors.size(); i++) {
+    uint8_t  raw[MAX_RAW];
+    size_t   len = 0;
+    uint8_t  src = 0;
+    uint32_t seenAt = 0;
+    int      rssi = 0;
+
+    portENTER_CRITICAL(&mux);
+    if (sensors[i].fresh) {
+      len = sensors[i].rawLen;
+      src = sensors[i].src;
+      seenAt = sensors[i].lastSeen;
+      rssi = sensors[i].rssi;
+      memcpy(raw, sensors[i].raw, len);
+      sensors[i].fresh = false;
+    }
+    portEXIT_CRITICAL(&mux);
+
+    if (len == 0) continue;
+
+    TPMSReading r;
+    if (decodeTPMS(sensors[i].family, raw, len, r)) {
+      sensors[i].last = r;
+      sensors[i].hasReading = true;
+      sensors[i].muted = false;      // valid data again: remove the mute straight away
+      if (print) Serial.printf("%s %s: %s\n", srcTag(src, sensors[i]), sensorTitle(sensors[i]).c_str(), describe(r).c_str());
+      evalAlarms(sensors[i], r, src, seenAt, rssi);
+    } else if (print && millis() - sensors[i].lastRawPrint > 5000) {
+      // No decoder (or decode failed): dump raw bytes so the layout can be worked out
+      sensors[i].lastRawPrint = millis();
+      Serial.printf("%s %s (%s): not decoded, raw=%s\n", srcTag(src, sensors[i]), sensorTitle(sensors[i]).c_str(),
+                    familyName(sensors[i].family), toHex(raw, len).c_str());
+    }
+  }
+}
+
+// ------------------------------------------------------------------
+// Serial command handling
+// ------------------------------------------------------------------
+void printHelp() {
+  Serial.println(F("Commands: scan [sec] | list | add <idx> [name] | addmac <mac|433 key> [name] |\n"
+                   "          name <idx> <name> | assign <idx> car|trailer|none |\n"
+                   "          remove <idx> | sensors | monitor on|off | filter on|off |\n"
+                   "          radio [ble|433|both] | radio profile <idx> |\n"
+                   "          repeater [auto|on|off|scan|add <idx>|unpair|mac <mac>] |\n"
+                   "          limit [high|low|loss|temp|batt|signal|lost|default] [value|off] |\n"
+                   "          alarms | ack [idx] | save | clear | help"));
+}
+
+// Split off the first word; returns the remainder in 'rest'
+String nextWord(String& rest) {
+  rest.trim();
+  int sp = rest.indexOf(' ');
+  String w;
+  if (sp < 0) { w = rest; rest = ""; }
+  else        { w = rest.substring(0, sp); rest = rest.substring(sp + 1); rest.trim(); }
+  return w;
+}
+
+void printRadio() {
+  uint32_t dropped;
+  portENTER_CRITICAL(&mux);
+  dropped = rxDropped;
+  portEXIT_CRITICAL(&mux);
+  Serial.printf("Radio mode    : %s (local radios; repeater data is used either way)\n", wsRadioModeName(radioMode));
+  Serial.printf("BLE scanner   : %s\n", (radioMode & WS_RADIO_BLE) ? "on" : "off");
+  rf433PrintStatus(Serial);
+  if (dropped) Serial.printf("Receive queue : %lu packets dropped (queue full)\n", (unsigned long)dropped);
+}
+
+void radioCommand(String rest) {
+  String sub = nextWord(rest);
+  sub.toLowerCase();
+  if (sub.length() == 0) { printRadio(); return; }
+  if (sub == "profile") {
+    int idx = rest.toInt();
+    if (rest.length() == 0 || !isDigit(rest[0]) || idx >= RF433_PROFILE_COUNT || !rf433SetProfile((uint8_t)idx)) {
+      Serial.printf("Bad profile - use 0..%u\n", (unsigned)(RF433_PROFILE_COUNT - 1));
+      return;
+    }
+    saveRadio();
+    Serial.printf("433 MHz profile %d: %s\n", idx, RF433_PROFILES[idx].name);
+    return;
+  }
+  uint8_t m = wsParseRadioMode(sub);
+  if (!m) { Serial.println("Usage: radio [ble|433|both] | radio profile <idx>"); return; }
+  radioMode = m;
+  rf433SetEnabled(m & WS_RADIO_433);
+  saveRadio();
+  Serial.printf("Radio mode %s (saved)\n", wsRadioModeName(m));
+#if !WS_ENABLE_433
+  if (m & WS_RADIO_433) Serial.println("Note: built without 433 MHz support (WS_ENABLE_433 0).");
+#endif
+}
+
+void handleCommand(String line) {
+  line.trim();
+  if (line.length() == 0) return;
+  String rest = line;
+  String cmd = nextWord(rest);
+  cmd.toLowerCase();
+
+  if (cmd == "scan") {
+    int sec = rest.length() ? rest.toInt() : DEFAULT_SCAN_SEC;
+    if (sec < 1 || sec > 60) sec = DEFAULT_SCAN_SEC;
+    bool was = monitoring;
+    monitoring = false;
+    doScanCommand(sec);
+    monitoring = was;
+  }
+  else if (cmd == "list")    printFound();
+  else if (cmd == "sensors") printSensors();
+  else if (cmd == "add") {
+    String idxStr = nextWord(rest);
+    int idx = idxStr.toInt();
+    if (idxStr.length() == 0 || idx < 0 || idx >= (int)found.size()) {
+      Serial.println("Bad index - run 'scan' then 'list'.");
+    } else {
+      addSensor(found[idx].addr, rest, found[idx].family);
+    }
+  }
+  else if (cmd == "addmac") {
+    String key = nextWord(rest);
+    key.trim();
+    key.toLowerCase();
+    if (!isRf433Key(key)) key = normMac(key);
+    if (!validKey(key)) Serial.println("Bad key. Use a BLE MAC (aa:bb:cc:dd:ee:ff) or a 433 key from 'scan' (433:<profile>:<id hex>)");
+    else addSensor(key, rest, familyFromKey(key));
+  }
+  else if (cmd == "radio")  radioCommand(rest);
+  else if (cmd == "name")   nameCommand(rest);
+  else if (cmd == "assign") assignCommand(rest);
+  else if (cmd == "remove") removeSensor(rest.toInt());
+  else if (cmd == "monitor") {
+    rest.toLowerCase();
+    if (rest == "on") {
+      if (sensors.empty()) Serial.println("Select at least one sensor first.");
+      else {
+        monitoring = true;
+        monitorStartMs = millis();                       // start of the "lost sensor" grace period
+        for (auto& sn : sensors) { sn.alarmActive &= (uint8_t)~AL_LOST; sn.muted = false; }
+        Serial.println("Monitoring ON");
+      }
+    } else if (rest == "off") {
+      monitoring = false; Serial.println("Monitoring OFF");
+    } else Serial.println("Usage: monitor on|off");
+  }
+  else if (cmd == "filter") {
+    rest.toLowerCase();
+    if (rest == "on")       { prefixFilter = true;  saveFilter(); Serial.println("TPMS filter ON (scan lists only recognised sensors)"); }
+    else if (rest == "off") { prefixFilter = false; saveFilter(); Serial.println("TPMS filter OFF (scan lists all BLE devices)"); }
+    else Serial.printf("TPMS filter is %s. Usage: filter on|off\n", prefixFilter ? "ON" : "OFF");
+  }
+  else if (cmd == "limit")  limitCommand(rest);
+  else if (cmd == "alarms") printAlarms();
+  else if (cmd == "ack")    ackCommand(rest);
+  else if (cmd == "repeater") repeaterCommand(rest);
+  else if (cmd == "save") { saveSensors(); Serial.println("Saved."); }
+  else if (cmd == "clear") {
+    portENTER_CRITICAL(&mux);
+    sensors.clear();
+    portEXIT_CRITICAL(&mux);
+    saveSensors();
+    Serial.println("Cleared.");
+  }
+  else if (cmd == "help") printHelp();
+  else Serial.println("Unknown command. Type 'help'.");
+}
+
+void pollSerial() {
+  while (Serial.available()) {
+    char c = (char)Serial.read();
+    if (c == '\n' || c == '\r') {
+      if (lineBuf.length()) { handleCommand(lineBuf); lineBuf = ""; }
+    } else if (lineBuf.length() < 120) {
+      lineBuf += c;
+    }
+  }
+}
+
+// ------------------------------------------------------------------
+// Arduino entry points
+// ------------------------------------------------------------------
+void setup() {
+  Serial.begin(SERIAL_BAUD);
+  delay(300);
+  Serial.println("\nWheelStat display unit");
+
+  loadSensors();
+  Serial.printf("Loaded %u saved sensor(s).\n", (unsigned)sensors.size());
+  loadRepeater();
+  loadLimits();
+  loadRadio();
+  startEspNow();   // before BLE init; both radios share the 2.4 GHz front end
+
+  // BLE is set up even when switched off, so "radio ble|both" works without a reboot
+  BLEDevice::init("");
+  pScan = BLEDevice::getScan();
+  pScan->setAdvertisedDeviceCallbacks(new AdvCallbacks(), true);  // true = want duplicates (repeat adverts)
+  pScan->setActiveScan(false);   // passive is enough for adverts and uses less power
+  pScan->setInterval(BLE_SCAN_INTERVAL_MS);
+  pScan->setWindow(BLE_SCAN_WINDOW_MS);
+
+  rf433Begin(onLocalRf433, radioMode & WS_RADIO_433, rf433ActiveProfile());
+  Serial.printf("Radio mode %s\n", wsRadioModeName(radioMode));
+
+  printHelp();
+}
+
+void loop() {
+  pollSerial();
+
+  // Local scanning is independent of the repeater: in-car sensors are always read here.
+  // 433 MHz frames arrive in their own task and wait in the receive queue.
+  if (monitoring && (radioMode & WS_RADIO_BLE)) runScan(MONITOR_SCAN_SEC);   // blocking; serial is checked between windows
+  else                                          delay(10);
+
+  serviceRx();                // local 433 frames and repeater packets -> sensors
+  processFresh(monitoring);   // decode new data from any source (prints only while monitoring)
+  serviceRepeater();
+  serviceAlarms();   // sensor-lost detection and 60 s reminders
+}
+
+/*
+  Notes
+  -----
+  * Sketch folder must be named "wheelstat_scanner" to match the .ino file name.
+  * Board: "ESP32 Dev Module". Tested against the ESP32 BLE Arduino API that
+    ships with the arduino-esp32 core; the callback signature is the same on
+    core 2.x and 3.x, but NimBLE-Arduino users will need small changes.
+  * If your TPMS puts data in service data instead of manufacturer data, use
+    dev.haveServiceData() / dev.getServiceData() in onResult().
+  * If your sensors need a connection (GATT notify), keep this scan/select
+    structure but replace the monitor step with BLEClient connect + notify
+    callbacks per selected address.
+*/

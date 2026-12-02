@@ -1,0 +1,12 @@
+# Arduino / arduino-cli build output (builds go outside the sketch folders, but just in case)
+build/
+*.bin
+*.elf
+*.map
+*.hex
+
+# Editor / OS clutter
+.vscode/
+*.code-workspace
+Thumbs.db
+desktop.ini
