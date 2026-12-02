@@ -332,11 +332,11 @@ async function saveLim(){for(var k=0;k<LIM.length;k++){var id=LIM[k][0],e=$('lim
 function fmt(v,d){return v===null||v===undefined?'-':Number(v).toFixed(d)}
 function ageCls(s){if(s.age===null)return 'lost';if(st.lim.lost!==null&&s.age>st.lim.lost)return 'lost';return s.age>30?'stale':'fresh';}
 function tyreTable(list){
-  var h='<table><tr><th>Tyre</th><th>psi</th><th>bar</th><th>&deg;C</th><th>V</th><th>Age</th><th>Via</th><th>RSSI</th><th>Alerts</th></tr>';
+  var h='<table><tr><th>Tyre</th><th>psi</th><th>bar</th><th>&deg;C</th><th>Batt</th><th>Age</th><th>Via</th><th>RSSI</th><th>Alerts</th></tr>';
   list.forEach(function(s){
     var age=s.age===null?'never':(s.age<120?s.age+' s':Math.round(s.age/60)+' min');
     var data=s.psi===null?'<td colspan="4" class="muted">'+(s.age===null?'':'not decoded '+esc(s.raw))+'</td>':
-      '<td>'+fmt(s.psi,1)+'</td><td>'+fmt(s.psi*0.0689476,2)+'</td><td>'+fmt(s.t,0)+'</td><td>'+fmt(s.v,1)+'</td>';
+      '<td>'+fmt(s.psi,1)+'</td><td>'+fmt(s.psi*0.0689476,2)+'</td><td>'+fmt(s.t,0)+'</td><td>'+(s.bp!==null&&s.bp!==undefined?fmt(s.bp,0)+' %':(s.v===null||s.v===undefined?'-':fmt(s.v,1)+' V'))+'</td>';
     h+='<tr><td><b>'+esc(s.name)+'</b></td>'+data+'<td class="'+ageCls(s)+'">'+age+'</td><td>'+esc(s.via)+'</td><td>'+(s.age===null?'-':s.rssi)+
        '</td><td class="al">'+esc(s.al)+(s.muted?' [muted]':'')+'</td></tr>';});
   return h+'</table>';

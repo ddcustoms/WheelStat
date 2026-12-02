@@ -1482,6 +1482,7 @@ void webBuildStatus(String& j) {
       j += ",\"psi\":"; webJsonNum(j, s.last.pressurePsi, 1);
       j += ",\"t\":";   j += String(s.last.tempC);
       j += ",\"v\":";   webJsonNum(j, s.last.batteryV, 2);
+      j += ",\"bp\":";  webJsonNum(j, s.last.batteryPct, 0);
       j += ",\"raw\":\"\"";
     } else {
       j += ",\"psi\":null,\"t\":null,\"v\":null,\"raw\":"; webJsonStr(j, toHex(raw, rawLen));
