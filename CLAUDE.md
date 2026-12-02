@@ -18,7 +18,7 @@ DIY tyre-pressure monitor for a 4WD plus caravan (10 tyres: 4 + 4 + a spare each
 - Local scanning never depends on the repeater: in-car sensors are always read directly. Repeater data only updates a sensor if newer than what the display unit already has.
 - BLE callbacks (and ESP-NOW / radio callbacks) must stay short: copy data under `portENTER_CRITICAL(&mux)` and decode in `loop()`.
 - Sensors are identified by a key string: a lowercase MAC for BLE (`aa:bb:cc:dd:ee:ff`); 433 MHz sensors use `433:<profile index>:<id hex>`. The profile index is in saved keys and in `WsRf433Pkt`, so `RF433_PROFILES` is append-only and must match on both units. `TpmsFamily` values are saved as numbers: append only (before `FAM_COUNT`).
-- Decoders are per sensor family (`decodeTPMS(family, bytes, len, out)` in `wheelstat_decoders.h`). Only the SYTPMS/"BR" family (ac:15:85) is implemented and verified by the user; the other families are stubs that return false. Do not invent byte layouts for them.
+- Decoders are per sensor family (`decodeTPMS(family, bytes, len, out)` in `wheelstat_decoders.h`). The SYTPMS/"BR" family (ac:15:85) is implemented and verified by the user. Sysgration/TP630 (80..87:ea:ca) is implemented from a byte table the user supplied (2026-12-02), cross-checked with the Theengs Decoder, but not yet verified on a real sensor. The other families are stubs that return false. Do not invent byte layouts for them.
 - Alarm limits use NAN for "disabled" and are persisted in flash; all pressures in psi.
 - Must compile on arduino-esp32 core 2.x and 3.x (user is on 3.3.12, ESP-IDF 5.x): ESP-NOW receive callback and some BLE types differ, handled with `ESP_ARDUINO_VERSION` checks.
 - Settings live in the Preferences namespace `"wheelstat"` (renamed from `"tpms"`, so old saved settings are not picked up).
@@ -40,6 +40,13 @@ Done:
   - Repeater (rewritten): BLE table + 433 table (dedupe by profile + ID bytes, 1.5 s per sensor, max 5 433-packets/s overall against noise), serial `radio|status|verbose|help`.
   - Display unit: local 433 frames and all repeater packets go through a POD receive queue (`RxItem`, `rxPushLocked`/`rxPop`) and are handled in `loop()` by `ingestRx()`, which feeds `noteFound()` and the sensor table. Local BLE still writes from its callback. `scan` runs BLE in 1 s slices and drains the queue between them; the list has one row per key and path, with Radio/Via columns. `addmac` takes BLE MACs or 433 keys (`validKey()`, `familyFromKey()`). `repeater` status shows the repeater's radios.
   - `TPMSReading.batteryV` defaults to NAN (no battery reading); `describe()` and the low-battery alarm cope with it.
+- Sysgration/TP630 decoder (`decodeSysgration`): an 18-byte frame (company ID `00 01`, then a position byte 0x80..0x87, then `EA CA`, then a 3-byte ID). The fields are:
+  - pressure: uint32 LE, in Pa
+  - temperature: int32 LE, in 0.01 C
+  - battery: a percentage byte
+  - alarm: bit 0 of the last byte
+
+  There is no checksum, so frames are rejected when a fixed byte or a value is out of range. Battery % goes in `TPMSReading.batteryPct` (NAN when the sensor does not send it). The low-battery alarm uses a fixed `LOW_BATT_PCT` of 20 % with 5 % hysteresis, so the saved `Limits` struct is unchanged; `limit batt off` turns it off as well.
 
 - Web UI (branch `main-wh` only):
   - `web [on|off|pass <pw>]`, saved as `web` / `webpass`. Access point SSID "WheelStat", WPA2, default password `tpms1234` (the user asked for "tpms", but WPA2 needs 8-63 characters), channel = `WS_NOW_CHANNEL` so ESP-NOW keeps working, max 2 phones, http://192.168.4.1/.
@@ -50,6 +57,7 @@ Done:
 
 Not verified yet:
 - Nothing has run on hardware. User has RadioLib 8.0.0; 8.x uses `begin(ConfigFSK_t)` (Hz/bps integers) and `setIrqAction`, 6.x/7.x the float `begin()` and `setPacketReceivedAction` (switched on `RADIOLIB_VERSION_MAJOR` in `wheelstat_433.h`). Only the 8.x branch has been compiled.
+- Sysgration pressure is decoded as gauge pressure. That is unverified: Theengs only gives Pa (divided by 100000 for bar). A sensor off the tyre should read about 0 psi if the value is gauge, or about 14.7 psi if it is absolute. The user's example, `E3 6D 00 00`, is 28131 Pa, which is 4.1 psi.
 - Unknown on purpose: which 433 sensor the user will use. Do not guess its protocol; frames are forwarded raw and shown in hex so the layout can be worked out. Then fill in the profile and `decodeRf433A()` (which must validate the sensor's checksum, since noise produces junk frames and junk IDs).
 
 ## Next steps
