@@ -9,6 +9,7 @@ struct TPMSReading {
   float pressurePsi = 0;   // gauge pressure
   int   tempC       = 0;
   float batteryV    = NAN; // NAN = this sensor does not report battery voltage
+  float batteryPct  = NAN; // NAN = this sensor does not report battery percent
   // status flags
   bool alarm = false, rotating = false, still = false, bgRot = false;
   bool decr2 = false, rising = false, decr1 = false, lowBatt = false;
@@ -21,6 +22,10 @@ inline String describe(const TPMSReading& r) {
   String s(buf);
   if (!isnan(r.batteryV)) {
     snprintf(buf, sizeof(buf), "  %.1f V", r.batteryV);
+    s += buf;
+  }
+  if (!isnan(r.batteryPct)) {
+    snprintf(buf, sizeof(buf), "  batt %.0f%%", r.batteryPct);
     s += buf;
   }
   if (r.alarm)    s += "  ALARM";
@@ -69,15 +74,36 @@ inline bool decodeSytpmsBr(const uint8_t* d, size_t len, TPMSReading& out) {
 }
 
 // Sysgration / TP630 / TomTom / Zeepin (80..87:ea:ca, UUID 0xFBB0, company ID 0x0100)
-// TODO: fill in offsets. Capture a few raw payloads (the sketch prints them for
-// undecoded sensors) and compare with a community decoder (e.g. Theengs Decoder)
-// for this family before trusting any layout.
+// Layout from the user's table, cross-checked with the Theengs Decoder "TPMS" model:
+//   d[0..1]   00 01        company ID position
+//   d[2]      0x80 + slot  sensor position (0x80..0x83 = FL/FR/RL/RR as paired)
+//   d[3..4]   EA CA        MAC prefix
+//   d[5..7]   sensor ID
+//   d[8..11]  pressure, uint32 LE, Pa (Theengs: /100000 = bar). Treated as gauge:
+//             NOT verified - an off-tyre sensor should read ~0 psi if gauge,
+//             ~14.7 psi if absolute.
+//   d[12..15] temperature, int32 LE, 0.01 C
+//   d[16]     battery, %
+//   d[17]     bit 0 = alarm (pressure / leak)
+// There is no checksum, so reject frames whose fixed bytes or ranges are wrong.
 inline bool decodeSysgration(const uint8_t* d, size_t len, TPMSReading& out) {
-  (void)d; (void)out;
-  if (len < 2) return false;
-  // TODO: length check for the real payload size
-  // TODO: pressure (units/scaling?), temperature, battery, alarm flags
-  return false;
+  if (len != 18) return false;
+  if (d[0] != 0x00 || d[1] != 0x01) return false;
+  if (d[2] < 0x80 || d[2] > 0x87) return false;
+  if (d[3] != 0xEA || d[4] != 0xCA) return false;
+
+  uint32_t pa = (uint32_t)d[8] | ((uint32_t)d[9] << 8) |
+                ((uint32_t)d[10] << 16) | ((uint32_t)d[11] << 24);
+  int32_t t   = (int32_t)((uint32_t)d[12] | ((uint32_t)d[13] << 8) |
+                          ((uint32_t)d[14] << 16) | ((uint32_t)d[15] << 24));
+  // 1,000,000 Pa = 145 psi: well above any car or caravan tyre
+  if (pa > 1000000UL || t < -4000 || t > 15000 || d[16] > 100) return false;
+
+  out.pressurePsi = pa * 0.000145038f;
+  out.tempC       = (int)lroundf(t / 100.0f);
+  out.batteryPct  = d[16];
+  out.alarm       = d[17] & 0x01;
+  return true;
 }
 
 // Goodyear BLE TPMS (7c:e1:52, company ID 0x0B99)

@@ -78,6 +78,10 @@ static const size_t   HIST_N           = 16;    // history samples kept per sens
 static const float    HYST_PSI         = 0.5f;  // alarm hysteresis (stops alarms flapping at the limit)
 static const float    HYST_TEMP_C      = 2.0f;
 static const float    HYST_BATT_V      = 0.1f;
+// Sensors that report battery % instead of volts (Sysgration): fixed limit, so the
+// saved Limits struct does not change. `limit batt off` disables this too.
+static const float    LOW_BATT_PCT     = 20.0f;
+static const float    HYST_BATT_PCT    = 5.0f;
 static const float    HYST_RSSI_DB     = 3.0f;
 
 // ------------------------------------------------------------------
@@ -1058,11 +1062,16 @@ void evalAlarms(Sensor& sn, const TPMSReading& r, uint8_t src, uint32_t seenAt, 
   applyAlarm(sn, AL_HIGH_T, on, src, d);
 
   bool lbEnabled = !isnan(lim.lowBattV);
-  bool lowNow    = lbEnabled && (r.lowBatt || r.batteryV < lim.lowBattV);
-  bool lowKeep   = lbEnabled && (r.lowBatt || r.batteryV <= lim.lowBattV + HYST_BATT_V);
+  // NAN compares false, so a sensor without volts (or without %) never trips that test
+  bool lowNow    = lbEnabled && (r.lowBatt || r.batteryV < lim.lowBattV ||
+                                 r.batteryPct < LOW_BATT_PCT);
+  bool lowKeep   = lbEnabled && (r.lowBatt || r.batteryV <= lim.lowBattV + HYST_BATT_V ||
+                                 r.batteryPct <= LOW_BATT_PCT + HYST_BATT_PCT);
   on = (sn.alarmActive & AL_LOW_BATT) ? lowKeep : lowNow;
   if (r.lowBatt && isnan(r.batteryV)) snprintf(d, sizeof(d), "sensor reports low battery");
   else if (r.lowBatt) snprintf(d, sizeof(d), "sensor reports low battery (%.1f V)", r.batteryV);
+  else if (!isnan(r.batteryPct))
+    snprintf(d, sizeof(d), "%.0f%% (limit %.0f%%)", r.batteryPct, LOW_BATT_PCT);
   else                snprintf(d, sizeof(d), "%.1f V (limit %.1f V)", r.batteryV, lim.lowBattV);
   applyAlarm(sn, AL_LOW_BATT, on, src, d);
 
