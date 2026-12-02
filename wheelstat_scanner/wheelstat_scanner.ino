@@ -10,6 +10,8 @@
     addmac <key> [name]  add a sensor by key: BLE MAC (aa:bb:cc:dd:ee:ff) or 433 key (433:0:a1b2c3d4)
     name <idx> <name>    name a tyre, e.g.  name 0 Axle 1 Right   (max 24 characters, saved)
     assign <idx> car|trailer|none   put a tyre on the car or the trailer (saved; 'caravan' = trailer)
+    pos <idx> 1L..4R|spare|none     where the tyre sits: axle (1 = front) and side, or spare (saved;
+                                    a default name follows it, e.g. "Axle 1 Right")
     radio           show radio mode and 433 MHz receiver status
     radio ble|433|both  choose the local radios (saved);  radio profile <idx>  433 MHz profile
     remove <idx>    remove a monitored sensor
@@ -18,7 +20,9 @@
     limit           show alarm limits;  limit <name> <value|off> to change (saved to flash)
                       names: high low (psi) | loss (psi/min) | temp (C) | batt (V) |
                              signal (dBm) | lost (seconds without data);  limit default = reset
-    alarms          list active alarms;  ack [idx]  silence "sensor lost" alerts until data returns
+    alarms          list active alarms with details
+    ack [idx [alarm]]  acknowledge alarms (all, one sensor's, or one: high low loss temp batt signal
+                    flag lost); "sensor lost" reminders stop until data returns
     repeater        show repeater status (mode, link, what it reports)
     repeater auto|on|off  AUTO = use the paired repeater automatically when it is heard
                           ON = expect it (warn if lost), OFF = ignore it (car-only operation)
@@ -115,6 +119,15 @@ struct PSample { uint32_t ms; float psi; };
 enum Vehicle : uint8_t { VEH_NONE = 0, VEH_CAR = 1, VEH_TRAILER = 2 };
 static const size_t MAX_NAME_LEN = 24;
 
+// Where a tyre sits on its vehicle, for the display layout. Saved in flash as a number:
+// 0 = not set, 1 = spare, 2.. = 2 + (axle - 1) * 2 + (right ? 1 : 0), axle 1 = front.
+static const uint8_t POS_NONE  = 0;
+static const uint8_t POS_SPARE = 1;
+static const uint8_t MAX_AXLES = 4;
+static const uint8_t POS_MAX   = 2 + (MAX_AXLES - 1) * 2 + 1;
+// (posMake/posAxle/posRight are in the Helpers section: Arduino puts its generated function
+//  prototypes before the first function, so no function may come before the types)
+
 enum Via : uint8_t { VIA_LOCAL = 0, VIA_RPT = 1 };
 
 struct FoundDevice {
@@ -145,6 +158,7 @@ struct Sensor {
   String   addr;             // sensor key (BLE MAC or 433 key)
   String   label;            // user's name for the tyre, e.g. "Axle 1 Right" (max MAX_NAME_LEN)
   uint8_t  vehicle = 0;      // Vehicle: which vehicle the tyre is on (for the display layout)
+  uint8_t  pos     = POS_NONE; // axle and side, or spare (for the display layout)
   uint8_t  raw[MAX_RAW];
   size_t   rawLen   = 0;
   bool     fresh    = false;   // new raw data waiting to be decoded
@@ -157,6 +171,9 @@ struct Sensor {
   uint8_t  src = VIA_LOCAL;         // path of the latest data: VIA_LOCAL or VIA_RPT
   // alarm tracking
   uint8_t  alarmActive = 0;         // AlarmBit mask of alarms currently raised
+  uint8_t  acked = 0;               // AlarmBit mask the user acknowledged; a bit is cleared when its alarm clears
+  uint32_t alarmAt[8] = {0};        // millis() when each alarm (by bit number) was last raised
+  char     alarmText[8][48] = {{0}}; // latest detail of each alarm, e.g. "24.1 psi (limit 28.0 psi)"
   bool     muted = false;           // "sensor lost" alerts acknowledged; cleared when valid data returns
   uint32_t lastLostAlarm = 0;
   float    rssiAvg = 0;
@@ -264,6 +281,40 @@ const char* vehicleName(uint8_t v) {
   return "-";
 }
 
+uint8_t posMake(uint8_t axle, bool right) { return (uint8_t)(2 + (axle - 1) * 2 + (right ? 1 : 0)); }
+uint8_t posAxle(uint8_t p)  { return p >= 2 ? (uint8_t)((p - 2) / 2 + 1) : 0; }
+bool    posRight(uint8_t p) { return p >= 2 && ((p - 2) & 1); }
+
+// Short position code: "1L", "2R", "spare" or "-"
+String posName(uint8_t p) {
+  if (p == POS_SPARE) return "spare";
+  if (p < 2 || p > POS_MAX) return "-";
+  return String(posAxle(p)) + (posRight(p) ? "R" : "L");
+}
+
+// Long position name, used as the default tyre name: "Axle 1 Right", "Spare"
+String posLongName(uint8_t p) {
+  if (p == POS_SPARE) return "Spare";
+  if (p < 2 || p > POS_MAX) return "";
+  return "Axle " + String(posAxle(p)) + (posRight(p) ? " Right" : " Left");
+}
+
+// "1L".."4R" (also "1 left"), "spare", "none"; false if not understood
+bool parsePos(String s, uint8_t& out) {
+  s.trim();
+  s.toLowerCase();
+  s.replace(" ", "");
+  if (s == "none" || s == "-") { out = POS_NONE;  return true; }
+  if (s == "spare")            { out = POS_SPARE; return true; }
+  if (s.length() < 2 || !isDigit(s[0])) return false;
+  int axle = s[0] - '0';
+  String side = s.substring(1);
+  if (axle < 1 || axle > MAX_AXLES) return false;
+  if (side == "l" || side == "left")  { out = posMake(axle, false); return true; }
+  if (side == "r" || side == "right") { out = posMake(axle, true);  return true; }
+  return false;
+}
+
 // Name as used on serial lines: "Car Axle 1 Right", or just the name if not assigned
 String sensorTitle(const Sensor& sn) {
   if (sn.vehicle == VEH_NONE) return sn.label;
@@ -286,13 +337,14 @@ int findSensor(const String& addr) {
 }
 
 // ------------------------------------------------------------------
-// Persistence: sensors stored as "key|name|familyId|vehicle;..."; filter flag stored separately.
-// Names may not contain '|' or ';' (checked by validName()).
+// Persistence: sensors stored as "key|name|familyId|vehicle|pos;..."; filter flag stored separately.
+// Names may not contain '|' or ';' (checked by validName()). Older saves without vehicle/pos still load.
 // ------------------------------------------------------------------
 void saveSensors() {
   String s;
   for (auto& sn : sensors) {
-    s += sn.addr + "|" + sn.label + "|" + String((int)sn.family) + "|" + String((int)sn.vehicle) + ";";
+    s += sn.addr + "|" + sn.label + "|" + String((int)sn.family) + "|" + String((int)sn.vehicle) +
+         "|" + String((int)sn.pos) + ";";
   }
   prefs.begin("wheelstat", false);
   prefs.putString("sensors", s);
@@ -313,12 +365,17 @@ void loadSensors() {
     int bar1 = item.indexOf('|');
     int bar2 = (bar1 >= 0) ? item.indexOf('|', bar1 + 1) : -1;
     int bar3 = (bar2 >= 0) ? item.indexOf('|', bar2 + 1) : -1;
+    int bar4 = (bar3 >= 0) ? item.indexOf('|', bar3 + 1) : -1;
     Sensor sn;
     sn.addr  = (bar1 >= 0) ? item.substring(0, bar1) : item;
     sn.label = (bar1 >= 0) ? item.substring(bar1 + 1, bar2 >= 0 ? bar2 : item.length()) : "";
     if (bar3 >= 0) {               // vehicle field added after the family field
-      int v = item.substring(bar3 + 1).toInt();
+      int v = item.substring(bar3 + 1, bar4 >= 0 ? bar4 : item.length()).toInt();
       sn.vehicle = (v >= VEH_NONE && v <= VEH_TRAILER) ? (uint8_t)v : (uint8_t)VEH_NONE;
+    }
+    if (bar4 >= 0) {               // position field added after the vehicle field
+      int p = item.substring(bar4 + 1).toInt();
+      sn.pos = (p >= POS_NONE && p <= POS_MAX) ? (uint8_t)p : POS_NONE;
     }
     if (bar2 >= 0) {
       sn.family = (TpmsFamily)item.substring(bar2 + 1, bar3 >= 0 ? bar3 : item.length()).toInt();
@@ -947,6 +1004,40 @@ void assignCommand(String rest) {
   checkDuplicateName(idx);
 }
 
+// A name the user has not chosen: "S3" from addSensor(), or the long name of the position
+bool isAutoLabel(const String& label, uint8_t oldPos) {
+  if (label.length() >= 2 && label[0] == 'S') {
+    bool digits = true;
+    for (size_t i = 1; i < label.length(); i++) if (!isDigit(label[i])) digits = false;
+    if (digits) return true;
+  }
+  return oldPos != POS_NONE && label == posLongName(oldPos);
+}
+
+// pos <idx> 1L..4R|spare|none   e.g. pos 0 1R = axle 1 (front), right side
+void posCommand(String rest) {
+  int idx = sensorIndexArg(rest);
+  if (idx < 0) return;
+  uint8_t p;
+  if (!parsePos(rest, p)) {
+    Serial.printf("Usage: pos <idx> <axle><L|R>|spare|none   (axle 1..%u, 1 = front), e.g. pos 0 1R\n",
+                  (unsigned)MAX_AXLES);
+    return;
+  }
+  Sensor& sn = sensors[idx];
+  // Names still at their default follow the position, so "pos 0 1R" also names it "Axle 1 Right"
+  if (p != POS_NONE && isAutoLabel(sn.label, sn.pos)) sn.label = posLongName(p);
+  sn.pos = p;
+  saveSensors();
+  Serial.printf("[%d] '%s' position %s\n", idx, sensorTitle(sn).c_str(), posName(p).c_str());
+  if (sn.vehicle == VEH_NONE && p != POS_NONE)
+    Serial.printf("Note: also put it on a vehicle: assign %d car|trailer\n", idx);
+  for (size_t i = 0; i < sensors.size(); i++) {
+    if ((int)i != idx && p != POS_NONE && sensors[i].vehicle == sn.vehicle && sensors[i].pos == p)
+      Serial.printf("Warning: sensor [%u] already has this position on this vehicle.\n", (unsigned)i);
+  }
+}
+
 void removeSensor(int idx) {
   if (idx < 0 || idx >= (int)sensors.size()) { Serial.println("Bad index."); return; }
   portENTER_CRITICAL(&mux);
@@ -991,14 +1082,36 @@ String alarmList(uint8_t mask) {
   return out;
 }
 
-// Raise/clear one alarm on a state change and report it on serial
+// Bit number 0..7 of a single AlarmBit (index into alarmAt / alarmText)
+uint8_t alarmIndex(uint8_t bit) { return (uint8_t)__builtin_ctz(bit); }
+
+// Short names used by "ack <idx> <alarm>" (same words as the limit names where there is one)
+uint8_t alarmBitFromWord(const String& w) {
+  if (w == "high")   return AL_HIGH_P;
+  if (w == "low")    return AL_LOW_P;
+  if (w == "loss")   return AL_LOSS;
+  if (w == "temp")   return AL_HIGH_T;
+  if (w == "batt")   return AL_LOW_BATT;
+  if (w == "signal") return AL_LOW_SIG;
+  if (w == "flag")   return AL_SENSOR;
+  if (w == "lost")   return AL_LOST;
+  return 0;
+}
+
+// Raise/clear one alarm on a state change and report it on serial. While it is on, the
+// detail text is kept up to date for the display (values change while the alarm stays).
 void applyAlarm(Sensor& sn, uint8_t bit, bool on, uint8_t src, const char* detail) {
   bool was = (sn.alarmActive & bit) != 0;
+  uint8_t i = alarmIndex(bit);
+  if (on) strlcpy(sn.alarmText[i], detail, sizeof(sn.alarmText[i]));
   if (on && !was) {
     sn.alarmActive |= bit;
+    sn.acked &= (uint8_t)~bit;
+    sn.alarmAt[i] = millis();
     Serial.printf("%s ALARM %s %s: %s\n", srcTag(src, sn), sensorTitle(sn).c_str(), alarmName(bit), detail);
   } else if (!on && was) {
     sn.alarmActive &= (uint8_t)~bit;
+    sn.acked &= (uint8_t)~bit;
     Serial.printf("%s CLEARED %s %s\n", srcTag(src, sn), sensorTitle(sn).c_str(), alarmName(bit));
   }
 }
@@ -1099,9 +1212,14 @@ void serviceAlarms() {
     if (ref == 0 || (int32_t)(monitorStartMs - ref) > 0) ref = monitorStartMs;   // ...or since monitoring started
     bool lost = (now - ref) > lostMs;
     bool was  = (sn.alarmActive & AL_LOST) != 0;
+    uint8_t li = alarmIndex(AL_LOST);
+    if (lost) snprintf(sn.alarmText[li], sizeof(sn.alarmText[li]), "not heard for %lu s (limit %.0f s)",
+                       (unsigned long)((now - ref) / 1000), lim.lostSec);
 
     if (lost && !was) {
       sn.alarmActive |= AL_LOST;
+      sn.acked &= (uint8_t)~AL_LOST;
+      sn.alarmAt[li] = now;
       sn.lastLostAlarm = now;
       printLost(sn, (now - ref) / 1000, false);
     } else if (lost && was) {
@@ -1111,30 +1229,42 @@ void serviceAlarms() {
       }
     } else if (!lost && was) {
       sn.alarmActive &= (uint8_t)~AL_LOST;
+      sn.acked &= (uint8_t)~AL_LOST;
       sn.muted = false;
       Serial.printf("%s CLEARED %s SIGNAL LOST: data received again\n", srcTagFor(sn), sensorTitle(sn).c_str());
     }
   }
 }
 
+// ack [idx [alarm]]: acknowledge active alarms (all, one sensor's, or one alarm of one sensor).
+// An acknowledged alarm stays active (and red on the display) until its condition clears, but
+// leaves the display's alarm bar; "sensor lost" reminders stop. A new alarm needs a new ack.
 void ackCommand(String rest) {
-  rest.trim();
+  String a = nextWord(rest);
+  String b = nextWord(rest);
+  b.toLowerCase();
   int only = -1;
-  if (rest.length()) {
-    if (!isDigit(rest[0]) || rest.toInt() >= (int)sensors.size()) { Serial.println("Bad sensor index."); return; }
-    only = rest.toInt();
+  uint8_t mask = 0xFF;
+  if (a.length()) {
+    if (!isDigit(a[0]) || a.toInt() >= (int)sensors.size()) { Serial.println("Bad sensor index."); return; }
+    only = a.toInt();
+  }
+  if (b.length()) {
+    mask = alarmBitFromWord(b);
+    if (!mask) { Serial.println("Usage: ack [idx [high|low|loss|temp|batt|signal|flag|lost]]"); return; }
   }
   int n = 0;
   for (size_t i = 0; i < sensors.size(); i++) {
     if (only >= 0 && (int)i != only) continue;
     Sensor& sn = sensors[i];
-    if ((sn.alarmActive & AL_LOST) && !sn.muted) {
-      sn.muted = true;
-      n++;
-      Serial.printf("Acknowledged %s - muted until data is received again\n", sensorTitle(sn).c_str());
-    }
+    uint8_t newly = sn.alarmActive & mask & (uint8_t)~sn.acked;
+    if (!newly) continue;
+    sn.acked |= newly;
+    if (newly & AL_LOST) sn.muted = true;
+    n++;
+    Serial.printf("Acknowledged %s: %s\n", sensorTitle(sn).c_str(), alarmList(newly).c_str());
   }
-  if (!n) Serial.println("No unacknowledged sensor-lost alerts.");
+  if (!n) Serial.println("No unacknowledged alarms.");
 }
 
 void printAlarms() {
@@ -1143,8 +1273,11 @@ void printAlarms() {
     Sensor& sn = sensors[i];
     if (!sn.alarmActive) continue;
     any = true;
-    Serial.printf("[%u] %-8s %s%s\n", (unsigned)i, sensorTitle(sn).c_str(), alarmList(sn.alarmActive).c_str(),
-                  sn.muted ? "  [MUTED]" : "");
+    for (uint8_t b = 1; b != 0; b <<= 1) {
+      if (!(sn.alarmActive & b)) continue;
+      Serial.printf("[%u] %s %s: %s%s\n", (unsigned)i, sensorTitle(sn).c_str(), alarmName(b),
+                    sn.alarmText[alarmIndex(b)], (sn.acked & b) ? "  [ACK]" : "");
+    }
   }
   if (!any) Serial.println("No active alarms.");
 }
@@ -1236,8 +1369,8 @@ void printSensors() {
       Sensor& s = sensors[i];
       if (s.vehicle != v) continue;
       if (!header) { Serial.printf("%s:\n", v == VEH_NONE ? "Not assigned (use: assign <idx> car|trailer)" : vehicleName(v)); header = true; }
-      Serial.printf("  [%u] %-*s %-22s %-16s ", (unsigned)i, (int)MAX_NAME_LEN, s.label.c_str(), s.addr.c_str(),
-                    familyName(s.family));
+      Serial.printf("  [%u] %-*s %-5s %-22s %-16s ", (unsigned)i, (int)MAX_NAME_LEN, s.label.c_str(),
+                    posName(s.pos).c_str(), s.addr.c_str(), familyName(s.family));
       if (s.lastSeen == 0) {
         Serial.print("not seen yet");
       } else {
@@ -1247,7 +1380,7 @@ void printSensors() {
         else              Serial.printf("raw=%s (not decoded)", toHex(s.raw, s.rawLen).c_str());
       }
       if (s.alarmActive) Serial.printf("  ALERTS: %s", alarmList(s.alarmActive).c_str());
-      if (s.muted)       Serial.print("  [MUTED]");
+      if (s.alarmActive & s.acked) Serial.printf("  [ACK: %s]", alarmList(s.alarmActive & s.acked).c_str());
       Serial.println();
     }
   }
@@ -1297,11 +1430,12 @@ void processFresh(bool print) {
 void printHelp() {
   Serial.println(F("Commands: scan [sec] | list | add <idx> [name] | addmac <mac|433 key> [name] |\n"
                    "          name <idx> <name> | assign <idx> car|trailer|none |\n"
+                   "          pos <idx> 1L..4R|spare|none |\n"
                    "          remove <idx> | sensors | monitor on|off | filter on|off |\n"
                    "          radio [ble|433|both] | radio profile <idx> |\n"
                    "          repeater [auto|on|off|scan|add <idx>|unpair|mac <mac>] |\n"
                    "          limit [high|low|loss|temp|batt|signal|lost|default] [value|off] |\n"
-                   "          alarms | ack [idx] | save | clear | help"));
+                   "          alarms | ack [idx [alarm]] | save | clear | help"));
 }
 
 // Split off the first word; returns the remainder in 'rest'
@@ -1387,6 +1521,7 @@ void handleCommand(String line) {
   else if (cmd == "radio")  radioCommand(rest);
   else if (cmd == "name")   nameCommand(rest);
   else if (cmd == "assign") assignCommand(rest);
+  else if (cmd == "pos")    posCommand(rest);
   else if (cmd == "remove") removeSensor(rest.toInt());
   else if (cmd == "monitor") {
     rest.toLowerCase();
@@ -1395,7 +1530,7 @@ void handleCommand(String line) {
       else {
         monitoring = true;
         monitorStartMs = millis();                       // start of the "lost sensor" grace period
-        for (auto& sn : sensors) { sn.alarmActive &= (uint8_t)~AL_LOST; sn.muted = false; }
+        for (auto& sn : sensors) { sn.alarmActive &= (uint8_t)~AL_LOST; sn.acked &= (uint8_t)~AL_LOST; sn.muted = false; }
         Serial.println("Monitoring ON");
       }
     } else if (rest == "off") {
