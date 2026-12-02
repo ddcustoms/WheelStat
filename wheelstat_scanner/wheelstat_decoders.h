@@ -106,6 +106,39 @@ inline bool decodeSysgration(const uint8_t* d, size_t len, TPMSReading& out) {
   return true;
 }
 
+// LyTPMS app sensors (company ID 0x00AC, UUID 0xFBB0), 17 bytes incl. company ID.
+// Layout from julianjc84/TPMS PROTOCOL.md and bkbilly/tpms_ble (both community
+// reverse-engineering), p = d + 2:
+//   p[0]      header, high nibble 0xB (meaning unknown; bkbilly reads it as battery)
+//   p[1]      pressure low 8 bits     p[6]  pressure bit 8 (0 or 1)
+//             counts x 0.03144 bar gauge (ITPMS app formula; the other source says 1/32)
+//   p[2]      temperature, C + 55
+//   p[3]      status: 0 steady, 1 falling, 2 rising per one source (3 also seen)
+//   p[4..5]   battery, mV, big-endian (tentative)
+//   p[7], p[8] unknown         p[9..14]  sensor MAC, byte-reversed
+// Checked by the user 2026-12-02: 3f -> 1.98 bar against a 2.0 bar gauge.
+// Temperature read 26 C vs 22 C ambient (not yet confirmed). No checksum is known,
+// so reject frames whose fixed bytes or ranges are wrong.
+inline bool decodeLyTpms(const uint8_t* d, size_t len, TPMSReading& out) {
+  if (len != 17 || d[0] != 0xAC || d[1] != 0x00) return false;
+  const uint8_t* p = d + 2;
+  if ((p[0] & 0xF0) != 0xB0 || p[6] > 1) return false;
+
+  int raw   = p[1] + (p[6] ? 256 : 0);
+  int tempC = (int)p[2] - 55;
+  if (tempC < -40 || tempC > 150) return false;
+
+  out.pressurePsi = raw * 0.03144f * 14.5038f;
+  out.tempC       = tempC;
+  uint16_t mv     = ((uint16_t)p[4] << 8) | p[5];
+  if (mv >= 1500 && mv <= 3700) out.batteryV = mv / 1000.0f;  // else leave NAN
+  // Not mapped to `alarm`: 0x03 was seen on a healthy tyre, so the status byte's
+  // meaning is not known well enough to raise an alarm from it.
+  out.decr1  = (p[3] == 1);
+  out.rising = (p[3] == 2);
+  return true;
+}
+
 // Goodyear BLE TPMS (7c:e1:52, company ID 0x0B99)
 inline bool decodeGoodyear(const uint8_t* d, size_t len, TPMSReading& out) {
   (void)d; (void)out;
@@ -155,7 +188,11 @@ inline bool decodeRf433A(const uint8_t* d, size_t len, TPMSReading& out) {
 inline bool decodeTPMS(TpmsFamily fam, const uint8_t* d, size_t len, TPMSReading& out) {
   switch (fam) {
     case FAM_SYTPMS_BR:  return decodeSytpmsBr(d, len, out);
-    case FAM_SYSGRATION: return decodeSysgration(d, len, out);
+    // A sensor added before LyTPMS was recognised (or reported by an older repeater)
+    // may be saved as Sysgration, since both share UUID 0xFBB0: each decoder checks
+    // its own company ID, so trying both is safe.
+    case FAM_SYSGRATION: return decodeSysgration(d, len, out) || decodeLyTpms(d, len, out);
+    case FAM_LYTPMS:     return decodeLyTpms(d, len, out);
     case FAM_GOODYEAR:   return decodeGoodyear(d, len, out);
     case FAM_WOAN:       return decodeWoan(d, len, out);
     case FAM_TELINK:     return decodeTelink(d, len, out);
