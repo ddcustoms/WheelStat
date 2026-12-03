@@ -2213,6 +2213,7 @@ void printHelp() {
                    "          rf <command> (run on the RF unit) | rpt <command> (run on the repeater) |\n"
                    "          limit [high|low|loss|temp|batt|signal|lost|default] [value|off] |\n"
                    "          alarms | ack [idx [alarm]] | ack status | log [clear] | save | clear | help"));
+  if (WS_ENABLE_WEB) Con.println(F("          web [on|off|pass <password>] | load [reset|save]   (web page)"));
 }
 
 // Split off the first word; returns the remainder in 'rest'
