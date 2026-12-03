@@ -124,6 +124,7 @@ The [Operating guide](docs/operation.md) covers daily use, alarms, the menus and
 | [Known TPMS sensors](docs/sensors.md) | Which sensors work and how they are recognised; how to help add a new one |
 | [Operating guide](docs/operation.md) | Setup wizard, screens, alarms, menus, repeater, alarm log, serial commands |
 | [Troubleshooting](docs/troubleshooting.md) | Common problems and how to diagnose them |
+| [Web variant](docs/web.md) | The `main-wh` branch: the display and settings on a phone or tablet over the unit's own Wi-Fi |
 | [Contributing](CONTRIBUTING.md) | How to report problems and add sensor support |
 
 ## Project status
@@ -147,7 +148,7 @@ Branches:
 | Branch | Contents |
 |---|---|
 | `main` | The current version: touchscreen display, RF unit over RS485, and everything described here |
-| `main-wh` | Web variant: the display and all settings in a phone or tablet browser over the unit's own Wi-Fi, instead of a touchscreen |
+| `main-wh` | Web variant: `main` plus the display and all settings in a phone or tablet browser over the unit's own Wi-Fi, alongside the touchscreen or on a plain ESP32 without one. See [Web variant](docs/web.md) |
 | `main-gui` | Where the touchscreen version was developed; now merged into `main` |
 
 ## Repository layout
