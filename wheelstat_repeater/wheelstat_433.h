@@ -4,7 +4,8 @@
 #include "wheelstat_proto.h"
 
 // WheelStat 433 MHz receiver (CC1101 via RadioLib), shared by the display unit
-// (wheelstat_scanner) and the repeater (wheelstat_repeater). Keep both copies identical.
+// (wheelstat_scanner), the repeater (wheelstat_repeater) and the RF unit (wheelstat_rfunit).
+// Keep all copies identical.
 //
 // The CC1101 is driven from its own FreeRTOS task because the BLE scan blocks loop()
 // for seconds at a time. The task calls back once per received frame; the callback runs
@@ -223,10 +224,17 @@ static void IRAM_ATTR rf433Isr() {
   if (woken) portYIELD_FROM_ISR();
 }
 
+// Only detach the GDO0 interrupt if it was attached: detaching one that never was makes
+// ESP-IDF log "GPIO isr service is not installed" (every retry while no CC1101 answers)
+static bool rfIrqAttached = false;
+
 // Applies a profile and starts listening. Returns a RadioLib status code.
 // RadioLib 8 changed begin() to a config struct in Hz / bps and renamed the interrupt calls
 #if RADIOLIB_VERSION_MAJOR >= 8
-static void rf433SetIrq(void (*isr)(void)) { if (isr) rfRadio->setIrqAction(isr); else rfRadio->clearIrqAction(); }
+static void rf433SetIrq(void (*isr)(void)) {
+  if (isr) { rfRadio->setIrqAction(isr); rfIrqAttached = true; }
+  else if (rfIrqAttached) { rfRadio->clearIrqAction(); rfIrqAttached = false; }
+}
 static int  rf433BeginRadio(const Rf433Profile& p) {
   ConfigFSK_t cfg;
   cfg.frequency          = RADIOLIB_UNIT_MEGA_FLT(p.freqMHz);
@@ -238,7 +246,10 @@ static int  rf433BeginRadio(const Rf433Profile& p) {
   return rfRadio->begin(cfg);
 }
 #else   // RadioLib 6.x / 7.x
-static void rf433SetIrq(void (*isr)(void)) { if (isr) rfRadio->setPacketReceivedAction(isr); else rfRadio->clearPacketReceivedAction(); }
+static void rf433SetIrq(void (*isr)(void)) {
+  if (isr) { rfRadio->setPacketReceivedAction(isr); rfIrqAttached = true; }
+  else if (rfIrqAttached) { rfRadio->clearPacketReceivedAction(); rfIrqAttached = false; }
+}
 static int  rf433BeginRadio(const Rf433Profile& p) {
   return rfRadio->begin(p.freqMHz, p.bitrateKbps, p.deviationKHz, p.rxBwKHz, 10, 16);
 }
