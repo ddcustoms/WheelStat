@@ -138,18 +138,17 @@ WheelStat is in **beta**. What works today:
 | SYTPMS / "BR" BLE sensors | Supported and verified |
 | LyTPMS BLE sensors | Supported; pressure checked against a gauge |
 | Sysgration / TP630 BLE sensors | Decoder written, not yet verified on a real sensor |
-| Touchscreen main view and alarm pop-ups | Built for the Waveshare 5B |
-| Touchscreen menus, setup wizard, wheel picture, alarm log | In first hardware testing |
+| Touchscreen: tyre view, alarm pop-ups, menus, setup wizard, wheel picture, alarm log | Working on hardware (Waveshare 5B) |
 | 433 MHz sensors | Receiver works and shows raw frames; no sensor decoder yet |
 | Dedicated power supply | In development |
 
-Development branches:
+Branches:
 
 | Branch | Contents |
 |---|---|
-| `main-gui` | Current development: touchscreen display, RF unit over RS485, and everything described here |
-| `main-wh` | Variant with a Wi-Fi web page instead of a touchscreen (phone browser, access point "WheelStat") |
-| `main` | Earlier serial-only version for a plain ESP32 |
+| `main` | The current version: touchscreen display, RF unit over RS485, and everything described here |
+| `main-wh` | Web variant: the display and all settings in a phone or tablet browser over the unit's own Wi-Fi, instead of a touchscreen |
+| `main-gui` | Where the touchscreen version was developed; now merged into `main` |
 
 ## Repository layout
 

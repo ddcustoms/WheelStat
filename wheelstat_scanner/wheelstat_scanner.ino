@@ -10,8 +10,15 @@
     addmac <key> [name]  add a sensor by key: BLE MAC (aa:bb:cc:dd:ee:ff) or 433 key (433:0:a1b2c3d4)
     name <idx> <name>    name a tyre, e.g.  name 0 Axle 1 Right   (max 24 characters, saved)
     assign <idx> car|trailer|none   put a tyre on the car or the trailer (saved; 'caravan' = trailer)
-    pos <idx> 1L..4R|spare|none     where the tyre sits: axle (1 = front) and side, or spare (saved;
-                                    a default name follows it, e.g. "Axle 1 Right")
+    pos <idx> 1L..4R|1C|spare|none  where the tyre sits: axle (1 = front) and side, centre (bike:
+                                    1C = front, 2C = rear) or spare (saved; a default name follows it,
+                                    e.g. "Axle 1 Right")
+    place <key> car|trailer|none [pos]  add the sensor if needed and put it on a wheel in one go
+                    (what tapping a wheel on the screen sends; a sensor already there is moved off)
+    vehicle [bike|car|car+trailer [axles 1-4] [spare|nospare]]  what is monitored (wheel picture)
+    wizard          open the setup wizard on the screen (it opens by itself until a vehicle is set)
+    log [clear]     alarm log since start-up: raised, acknowledged, cleared (RAM only)
+    ack status      acknowledge the RF unit / repeater fault flashing on the screen
     radio           show radio mode and 433 MHz receiver status
     radio ble|433|both  choose the local radios (saved);  radio profile <idx>  433 MHz profile
     remove <idx>    remove a monitored sensor
@@ -140,11 +147,15 @@ enum Vehicle : uint8_t { VEH_NONE = 0, VEH_CAR = 1, VEH_TRAILER = 2 };
 static const size_t MAX_NAME_LEN = 24;
 
 // Where a tyre sits on its vehicle, for the display layout. Saved in flash as a number:
-// 0 = not set, 1 = spare, 2.. = 2 + (axle - 1) * 2 + (right ? 1 : 0), axle 1 = front.
-static const uint8_t POS_NONE  = 0;
-static const uint8_t POS_SPARE = 1;
-static const uint8_t MAX_AXLES = 4;
-static const uint8_t POS_MAX   = 2 + (MAX_AXLES - 1) * 2 + 1;
+// 0 = not set, 1 = spare, 2.. = 2 + (axle - 1) * 2 + (right ? 1 : 0), axle 1 = front,
+// 10.. = centre of axle 1.. (single-track vehicles: a bike's front and rear wheel).
+static const uint8_t POS_NONE   = 0;
+static const uint8_t POS_SPARE  = 1;
+static const uint8_t MAX_AXLES  = 4;
+static const uint8_t POS_CENTER = 10;
+static const uint8_t POS_MAX    = POS_CENTER + MAX_AXLES - 1;
+static_assert(2 + (MAX_AXLES - 1) * 2 + 1 < POS_CENTER, "side positions run into the centre positions");
+static_assert(POS_CENTER == WS_GUI_POS_CENTER, "wheelstat_gui.h uses the same centre positions");
 // (posMake/posAxle/posRight are in the Helpers section: Arduino puts its generated function
 //  prototypes before the first function, so no function may come before the types)
 
@@ -220,6 +231,27 @@ String        lineBuf;
 Limits        lim;               // alarm limits (persisted)
 uint32_t      monitorStartMs = 0; // when monitoring last started (grace period for "lost" detection)
 volatile uint8_t radioMode = WS_RADIO_BLE;   // local radios (persisted); repeater data is used either way
+
+// What is being monitored (persisted; set by "vehicle" / the setup wizard). Only the display
+// uses it: the wheel picture, and "Bike" instead of "Car" in names.
+uint8_t       vehType      = VT_NONE;   // GuiVehType; VT_NONE = not set up (the screen opens the wizard)
+uint8_t       trailerAxles = 2;
+bool          spareTyres   = true;
+uint8_t       wizardReq    = 0;         // "wizard": the screen opens the setup wizard when this changes
+
+// Touchscreen bookkeeping (loop() only)
+uint32_t      foundSeq    = 0;          // a scan finished
+uint32_t      rptScanSeq  = 0;          // a repeater scan finished
+uint32_t      noteSeq     = 0;          // guiNote(): a message for the screen
+char          noteText[100] = "";
+
+// Header status fault (RF unit / repeater): flashes on the screen until acknowledged ("ack status")
+char          statusErr[48] = "";
+bool          statusAcked   = false;
+
+// Alarm log since start-up (RAM only): raised, acknowledged, cleared
+GuiLog        alarmLog;
+uint32_t      logSubmitted = 0;
 
 RxItem        rxq[RXQ_LEN];      // ring buffer, guarded by mux
 size_t        rxHead = 0, rxCount = 0;
@@ -342,44 +374,76 @@ TpmsFamily familyFromKey(const String& k) {
 
 const char* vehicleName(uint8_t v) {
   switch (v) {
-    case VEH_CAR:     return "Car";
+    case VEH_CAR:     return vehType == VT_BIKE ? "Bike" : "Car";
     case VEH_TRAILER: return "Trailer";
   }
   return "-";
 }
 
-uint8_t posMake(uint8_t axle, bool right) { return (uint8_t)(2 + (axle - 1) * 2 + (right ? 1 : 0)); }
-uint8_t posAxle(uint8_t p)  { return p >= 2 ? (uint8_t)((p - 2) / 2 + 1) : 0; }
-bool    posRight(uint8_t p) { return p >= 2 && ((p - 2) & 1); }
+const char* vehTypeName(uint8_t t) {
+  switch (t) {
+    case VT_BIKE:        return "bike";
+    case VT_CAR:         return "car";
+    case VT_CAR_TRAILER: return "car+trailer";
+  }
+  return "not set up";
+}
 
-// Short position code: "1L", "2R", "spare" or "-"
+uint8_t posMake(uint8_t axle, bool right) { return (uint8_t)(2 + (axle - 1) * 2 + (right ? 1 : 0)); }
+bool    posCenter(uint8_t p) { return p >= POS_CENTER && p <= POS_MAX; }
+uint8_t posAxle(uint8_t p) {
+  if (posCenter(p)) return (uint8_t)(p - POS_CENTER + 1);
+  return p >= 2 ? (uint8_t)((p - 2) / 2 + 1) : 0;
+}
+bool    posRight(uint8_t p) { return p >= 2 && !posCenter(p) && ((p - 2) & 1); }
+
+// Short position code: "1L", "2R", "1C", "spare" or "-"
 String posName(uint8_t p) {
   if (p == POS_SPARE) return "spare";
   if (p < 2 || p > POS_MAX) return "-";
+  if (posCenter(p)) return String(posAxle(p)) + "C";
   return String(posAxle(p)) + (posRight(p) ? "R" : "L");
 }
 
-// Long position name, used as the default tyre name: "Axle 1 Right", "Spare"
+// Long position name, used as the default tyre name: "Axle 1 Right", "Spare", "Front"
 String posLongName(uint8_t p) {
   if (p == POS_SPARE) return "Spare";
   if (p < 2 || p > POS_MAX) return "";
+  if (posCenter(p)) {
+    if (posAxle(p) == 1) return "Front";
+    if (posAxle(p) == 2) return "Rear";
+    return "Axle " + String(posAxle(p)) + " Centre";
+  }
   return "Axle " + String(posAxle(p)) + (posRight(p) ? " Right" : " Left");
 }
 
-// "1L".."4R" (also "1 left"), "spare", "none"; false if not understood
+// "1L".."4R" (also "1 left"), "1C" (centre, for a bike), "front", "rear", "spare", "none";
+// false if not understood
 bool parsePos(String s, uint8_t& out) {
   s.trim();
   s.toLowerCase();
   s.replace(" ", "");
   if (s == "none" || s == "-") { out = POS_NONE;  return true; }
   if (s == "spare")            { out = POS_SPARE; return true; }
+  if (s == "front")            { out = POS_CENTER;     return true; }
+  if (s == "rear")             { out = POS_CENTER + 1; return true; }
   if (s.length() < 2 || !isDigit(s[0])) return false;
   int axle = s[0] - '0';
   String side = s.substring(1);
   if (axle < 1 || axle > MAX_AXLES) return false;
   if (side == "l" || side == "left")  { out = posMake(axle, false); return true; }
   if (side == "r" || side == "right") { out = posMake(axle, true);  return true; }
+  if (side == "c" || side == "centre" || side == "center") { out = (uint8_t)(POS_CENTER + axle - 1); return true; }
   return false;
+}
+
+// A message for the screen (shown for a few seconds) about the result of a touch command
+void guiNote(const char* fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(noteText, sizeof(noteText), fmt, ap);
+  va_end(ap);
+  noteSeq++;
 }
 
 // Name as used on serial lines: "Car Axle 1 Right", or just the name if not assigned
@@ -507,6 +571,92 @@ void loadLimits() {
   prefs.begin("wheelstat", true);
   if (prefs.getBytesLength("limits") == sizeof(Limits)) prefs.getBytes("limits", &lim, sizeof(lim));
   prefs.end();
+}
+
+void loadVehicle() {
+  prefs.begin("wheelstat", true);
+  uint8_t t = prefs.getUChar("vtype", VT_NONE);
+  uint8_t a = prefs.getUChar("taxles", 2);
+  spareTyres = prefs.getBool("spares", true);
+  prefs.end();
+  vehType = (t <= VT_CAR_TRAILER) ? t : (uint8_t)VT_NONE;
+  trailerAxles = (a >= 1 && a <= MAX_AXLES) ? a : 2;
+}
+
+void saveVehicle() {
+  prefs.begin("wheelstat", false);
+  prefs.putUChar("vtype", vehType);
+  prefs.putUChar("taxles", trailerAxles);
+  prefs.putBool("spares", spareTyres);
+  prefs.end();
+}
+
+// ------------------------------------------------------------------
+// Alarm log (since start-up, RAM only): what was raised, when it was acknowledged and cleared.
+// Sensor alarms are found again by key + alarm bit; unit faults (RF unit / repeater) use bit 0.
+// ------------------------------------------------------------------
+void logRaise(const char* key, uint8_t bit, const char* who, const char* what, const char* detail) {
+  GuiLogEntry& e = alarmLog.e[alarmLog.head];
+  memset(&e, 0, sizeof(e));
+  e.raisedMs = millis();
+  e.bit = bit;
+  strlcpy(e.key, key, sizeof(e.key));
+  strlcpy(e.who, who, sizeof(e.who));
+  strlcpy(e.what, what, sizeof(e.what));
+  strlcpy(e.detail, detail, sizeof(e.detail));
+  alarmLog.head = (uint8_t)((alarmLog.head + 1) % WS_LOG_LEN);
+  if (alarmLog.count < WS_LOG_LEN) alarmLog.count++;
+  alarmLog.seq++;
+}
+
+// Newest entry still open for this key + bit (nullptr if none, e.g. pushed out of the log)
+GuiLogEntry* logFindOpen(const char* key, uint8_t bit) {
+  for (int i = alarmLog.count - 1; i >= 0; i--) {
+    GuiLogEntry& e = alarmLog.e[(alarmLog.head + WS_LOG_LEN - alarmLog.count + i) % WS_LOG_LEN];
+    if (!e.cleared && e.bit == bit && strcmp(e.key, key) == 0) return &e;
+  }
+  return nullptr;
+}
+
+void logClear(const char* key, uint8_t bit) {
+  GuiLogEntry* e = logFindOpen(key, bit);
+  if (!e) return;
+  e->cleared = true;
+  e->clearedMs = millis();
+  alarmLog.seq++;
+}
+
+void logAck(const char* key, uint8_t bit) {
+  GuiLogEntry* e = logFindOpen(key, bit);
+  if (!e || e->acked) return;
+  e->acked = true;
+  e->ackedMs = millis();
+  alarmLog.seq++;
+}
+
+// All alarms of a sensor that is removed: nothing will clear them any more
+void logCloseSensor(const String& key) {
+  for (uint8_t b = 1; b != 0; b <<= 1) logClear(key.c_str(), b);
+}
+
+void fmtUptime(char* out, size_t n, uint32_t ms) {
+  uint32_t s = ms / 1000;
+  snprintf(out, n, "%lu:%02lu:%02lu", (unsigned long)(s / 3600), (unsigned long)(s / 60 % 60), (unsigned long)(s % 60));
+}
+
+void printLog() {
+  if (alarmLog.count == 0) { Serial.println("Alarm log is empty (it starts again at every restart)."); return; }
+  Serial.println("Alarm log since start-up (times are h:mm:ss after start-up):");
+  for (uint8_t i = 0; i < alarmLog.count; i++) {
+    const GuiLogEntry& e = guiLogAt(alarmLog, i);
+    char at[16], ack[16], clr[16];
+    fmtUptime(at, sizeof(at), e.raisedMs);
+    fmtUptime(ack, sizeof(ack), e.ackedMs);
+    fmtUptime(clr, sizeof(clr), e.clearedMs);
+    Serial.printf("  %s  %s %s: %s  | %s%s | %s%s\n", at, e.who, e.what, e.detail,
+                  e.acked ? "acknowledged " : "NOT acknowledged", e.acked ? ack : "",
+                  e.cleared ? "cleared " : "STILL ACTIVE", e.cleared ? clr : "");
+  }
 }
 
 // ------------------------------------------------------------------
@@ -1265,6 +1415,7 @@ void repeaterCommand(String rest) {
       Serial.printf("Listening for repeaters for %d s...\n", sec);
       uint32_t t0 = millis();
       while (millis() - t0 < (uint32_t)sec * 1000) delay(20);   // ESP-NOW callbacks keep running
+      rptScanSeq++;
     }
     printDiscovered();
   } else if (sub == "add") {
@@ -1286,6 +1437,7 @@ void repeaterCommand(String rest) {
     portEXIT_CRITICAL(&mux);
     saveRepeater();
     Serial.printf("Paired with %s (%s)\n", d.name[0] ? d.name : "unnamed", macToStr(d.mac).c_str());
+    guiNote("Paired with repeater %s", d.name[0] ? d.name : macToStr(d.mac).c_str());
   } else if (sub == "unpair") {
     portENTER_CRITICAL(&mux);
     rpt.paired = false; rpt.lastHeard = 0; memset(rpt.mac, 0, 6); rpt.name[0] = 0;
@@ -1358,6 +1510,7 @@ void doScanCommand(int seconds) {
   collectFound = false;
   portEXIT_CRITICAL(&mux);
 
+  foundSeq++;                      // the screen shows the new list
   printFound();
 }
 
@@ -1481,11 +1634,118 @@ void posCommand(String rest) {
 
 void removeSensor(int idx) {
   if (idx < 0 || idx >= (int)sensors.size()) { Serial.println("Bad index."); return; }
+  String title = sensorTitle(sensors[idx]);
+  logCloseSensor(sensors[idx].addr);
   portENTER_CRITICAL(&mux);
   sensors.erase(sensors.begin() + idx);
   portEXIT_CRITICAL(&mux);
   saveSensors();
   Serial.println("Removed.");
+  guiNote("Removed %s", title.c_str());
+}
+
+// Sensor key typed or from the screen -> normalised key ("" if not valid)
+String keyArg(String k) {
+  k.trim();
+  k.toLowerCase();
+  if (!isRf433Key(k)) k = normMac(k);
+  return validKey(k) ? k : String();
+}
+
+// place <key> car|trailer|bike|none [pos]: add the sensor if it is not monitored yet, put it on
+// a vehicle and a wheel. This is what tapping a wheel on the screen sends. A sensor already on
+// that wheel is moved off it (to "not placed"). Starts monitoring if it was off.
+void placeCommand(String rest) {
+  String key = keyArg(nextWord(rest));
+  String veh = nextWord(rest);
+  veh.toLowerCase();
+  uint8_t v, p = POS_NONE;
+  if      (veh == "car" || veh == "bike")        v = VEH_CAR;
+  else if (veh == "trailer" || veh == "caravan") v = VEH_TRAILER;
+  else if (veh == "none")                        v = VEH_NONE;
+  else v = 0xFF;
+  if (!key.length() || v == 0xFF || (rest.length() && !parsePos(rest, p))) {
+    Serial.println("Usage: place <mac|433 key> car|trailer|none [1L..4R|1C|spare]");
+    return;
+  }
+  if (v == VEH_NONE) p = POS_NONE;
+
+  int idx = findSensor(key);
+  if (idx < 0) {
+    TpmsFamily fam = FAM_NONE;                         // family the scan recognised, if any
+    for (auto& f : found) if (f.addr == key && f.family != FAM_NONE) fam = f.family;
+    if (fam == FAM_NONE) fam = familyFromKey(key);
+    addSensor(key, "", fam);
+    idx = findSensor(key);
+    if (idx < 0) { guiNote("Could not add %s: the sensor list is full (max %u)", key.c_str(), (unsigned)MAX_SENSORS); return; }
+  }
+
+  String moved;
+  if (v != VEH_NONE && p != POS_NONE) {
+    for (size_t i = 0; i < sensors.size(); i++) {
+      Sensor& o = sensors[i];
+      if ((int)i == idx || o.vehicle != v || o.pos != p) continue;
+      if (isAutoLabel(o.label, o.pos)) o.label = "S" + String(i + 1);
+      o.pos = POS_NONE;
+      o.vehicle = VEH_NONE;
+      moved = o.label;
+      Serial.printf("[%u] %s moved off that wheel (not placed now)\n", (unsigned)i, o.addr.c_str());
+    }
+  }
+
+  Sensor& sn = sensors[idx];
+  if (isAutoLabel(sn.label, sn.pos)) sn.label = (p != POS_NONE) ? posLongName(p) : ("S" + String(idx + 1));
+  sn.vehicle = v;
+  sn.pos = p;
+  saveSensors();
+  Serial.printf("[%d] %s is now '%s' (%s)\n", idx, key.c_str(), sensorTitle(sn).c_str(),
+                v == VEH_NONE ? "not placed" : posName(p).c_str());
+  if (moved.length()) guiNote("%s set as %s. %s is no longer placed.", key.c_str(), sensorTitle(sn).c_str(), moved.c_str());
+  else if (v == VEH_NONE) guiNote("%s is monitored but not placed on a wheel", key.c_str());
+  else guiNote("%s set as %s", key.c_str(), sensorTitle(sn).c_str());
+
+  if (!monitoring) {
+    monitoring = true;
+    monitorStartMs = millis();
+    Serial.println("Monitoring ON");
+  }
+}
+
+// vehicle [bike|car|car+trailer|trailer [axles 1-4] [spare|nospare]]: what is monitored (for the
+// wheel picture on the screen; tyres keep their places)
+void vehicleCommand(String rest) {
+  String w = nextWord(rest);
+  w.toLowerCase();
+  if (w.length() == 0) {
+    Serial.printf("Vehicle: %s", vehTypeName(vehType));
+    if (vehType == VT_CAR_TRAILER) Serial.printf(", trailer axles %u", (unsigned)trailerAxles);
+    if (vehType != VT_BIKE && vehType != VT_NONE) Serial.printf(", spare tyres %s", spareTyres ? "yes" : "no");
+    Serial.println();
+    return;
+  }
+  uint8_t t;
+  if      (w == "bike")                                                    t = VT_BIKE;
+  else if (w == "car")                                                     t = VT_CAR;
+  else if (w == "car+trailer" || w == "trailer" || w == "caravan" || w == "car+caravan") t = VT_CAR_TRAILER;
+  else { Serial.println("Usage: vehicle [bike|car|car+trailer] [axles 1-4] [spare|nospare]"); return; }
+  uint8_t axles = trailerAxles;
+  bool spare = (vehType == VT_NONE) ? true : spareTyres;
+  while (rest.length()) {
+    String o = nextWord(rest);
+    o.toLowerCase();
+    if (o == "axles") continue;
+    if (o == "spare")                         spare = true;
+    else if (o == "nospare" || o == "no-spare") spare = false;
+    else if (isDigit(o[0]) && o.toInt() >= 1 && o.toInt() <= MAX_AXLES) axles = (uint8_t)o.toInt();
+    else { Serial.printf("Not understood: %s\n", o.c_str()); return; }
+  }
+  if (t == VT_BIKE) spare = false;
+  vehType = t;
+  trailerAxles = axles;
+  spareTyres = spare;
+  saveVehicle();
+  vehicleCommand("");
+  guiNote("Vehicle saved: %s", vehTypeName(vehType));
 }
 
 // ------------------------------------------------------------------
@@ -1550,10 +1810,12 @@ void applyAlarm(Sensor& sn, uint8_t bit, bool on, uint8_t src, const char* detai
     sn.acked &= (uint8_t)~bit;
     sn.alarmAt[i] = millis();
     Serial.printf("%s ALARM %s %s: %s\n", srcTag(src, sn), sensorTitle(sn).c_str(), alarmName(bit), detail);
+    logRaise(sn.addr.c_str(), bit, sensorTitle(sn).c_str(), alarmName(bit), detail);
   } else if (!on && was) {
     sn.alarmActive &= (uint8_t)~bit;
     sn.acked &= (uint8_t)~bit;
     Serial.printf("%s CLEARED %s %s\n", srcTag(src, sn), sensorTitle(sn).c_str(), alarmName(bit));
+    logClear(sn.addr.c_str(), bit);
   }
 }
 
@@ -1663,6 +1925,7 @@ void serviceAlarms() {
       sn.alarmAt[li] = now;
       sn.lastLostAlarm = now;
       printLost(sn, (now - ref) / 1000, false);
+      logRaise(sn.addr.c_str(), AL_LOST, sensorTitle(sn).c_str(), alarmName(AL_LOST), sn.alarmText[li]);
     } else if (lost && was) {
       if (!sn.muted && now - sn.lastLostAlarm >= LOST_REPEAT_MS) {
         sn.lastLostAlarm = now;
@@ -1673,6 +1936,7 @@ void serviceAlarms() {
       sn.acked &= (uint8_t)~AL_LOST;
       sn.muted = false;
       Serial.printf("%s CLEARED %s SIGNAL LOST: data received again\n", srcTagFor(sn), sensorTitle(sn).c_str());
+      logClear(sn.addr.c_str(), AL_LOST);
     }
   }
 }
@@ -1684,17 +1948,29 @@ void ackCommand(String rest) {
   String a = nextWord(rest);
   String b = nextWord(rest);
   b.toLowerCase();
+  a.toLowerCase();
   int only = -1;
   uint8_t mask = 0xFF;
+  int n = 0;
+  // "ack status" (tap on the flashing header) or plain "ack": the RF unit / repeater fault too
+  if ((a == "status" || a.length() == 0) && statusErr[0] && !statusAcked) {
+    statusAcked = true;
+    n++;
+    logAck("", 0);
+    Serial.printf("Acknowledged: %s\n", statusErr);
+    if (a == "status") return;
+  } else if (a == "status") {
+    Serial.println("No unit fault to acknowledge.");
+    return;
+  }
   if (a.length()) {
     if (!isDigit(a[0]) || a.toInt() >= (int)sensors.size()) { Serial.println("Bad sensor index."); return; }
     only = a.toInt();
   }
   if (b.length()) {
     mask = alarmBitFromWord(b);
-    if (!mask) { Serial.println("Usage: ack [idx [high|low|loss|temp|batt|signal|flag|lost]]"); return; }
+    if (!mask) { Serial.println("Usage: ack [idx [high|low|loss|temp|batt|signal|flag|lost]] | ack status"); return; }
   }
-  int n = 0;
   for (size_t i = 0; i < sensors.size(); i++) {
     if (only >= 0 && (int)i != only) continue;
     Sensor& sn = sensors[i];
@@ -1702,6 +1978,7 @@ void ackCommand(String rest) {
     if (!newly) continue;
     sn.acked |= newly;
     if (newly & AL_LOST) sn.muted = true;
+    for (uint8_t bit = 1; bit != 0; bit <<= 1) if (newly & bit) logAck(sn.addr.c_str(), bit);
     n++;
     Serial.printf("Acknowledged %s: %s\n", sensorTitle(sn).c_str(), alarmList(newly).c_str());
   }
@@ -1791,7 +2068,11 @@ void limitCommand(String rest) {
     Serial.println("Warning: low pressure limit is not below the high pressure limit.");
 
   if (name == "lost" && isnan(val)) {        // lost-sensor alerts disabled: drop any that are raised
-    for (auto& sn : sensors) { sn.alarmActive &= (uint8_t)~AL_LOST; sn.muted = false; }
+    for (auto& sn : sensors) {
+      if (sn.alarmActive & AL_LOST) logClear(sn.addr.c_str(), AL_LOST);
+      sn.alarmActive &= (uint8_t)~AL_LOST;
+      sn.muted = false;
+    }
   }
 }
 
@@ -1871,13 +2152,14 @@ void processFresh(bool print) {
 void printHelp() {
   Serial.println(F("Commands: scan [sec] | list | add <idx> [name] | addmac <mac|433 key> [name] |\n"
                    "          name <idx> <name> | assign <idx> car|trailer|none |\n"
-                   "          pos <idx> 1L..4R|spare|none |\n"
-                   "          remove <idx> | sensors | monitor on|off | filter on|off |\n"
+                   "          pos <idx> 1L..4R|1C|spare|none | place <key> car|trailer|none [pos] |\n"
+                   "          vehicle [bike|car|car+trailer [axles] [spare|nospare]] | wizard |\n"
+                   "          remove <idx|key> | sensors | monitor on|off | filter on|off |\n"
                    "          radio [ble|433|both] | radio profile <idx> |\n"
                    "          repeater [auto|on|off|scan|add <idx>|unpair|mac <mac>] | rfunit [swap] |\n"
                    "          rf <command> (run on the RF unit) | rpt <command> (run on the repeater) |\n"
                    "          limit [high|low|loss|temp|batt|signal|lost|default] [value|off] |\n"
-                   "          alarms | ack [idx [alarm]] | save | clear | help"));
+                   "          alarms | ack [idx [alarm]] | ack status | log [clear] | save | clear | help"));
 }
 
 // Split off the first word; returns the remainder in 'rest'
@@ -1976,7 +2258,29 @@ void handleCommand(String line) {
   else if (cmd == "name")   nameCommand(rest);
   else if (cmd == "assign") assignCommand(rest);
   else if (cmd == "pos")    posCommand(rest);
-  else if (cmd == "remove") removeSensor(rest.toInt());
+  else if (cmd == "place")  placeCommand(rest);
+  else if (cmd == "vehicle") vehicleCommand(rest);
+  else if (cmd == "wizard") {
+    wizardReq++;
+    Serial.println(WS_ENABLE_GUI ? "Setup wizard opened on the screen." : "No screen on this build.");
+  }
+  else if (cmd == "log") {
+    rest.toLowerCase();
+    if (rest == "clear") { memset(&alarmLog.e, 0, sizeof(alarmLog.e)); alarmLog.count = 0; alarmLog.head = 0; alarmLog.seq++; Serial.println("Alarm log cleared."); }
+    else printLog();
+  }
+  else if (cmd == "remove") {
+    // By index, or by key (the screen uses keys: indexes move when a sensor is removed)
+    if (rest.indexOf(':') >= 0) {
+      int idx = findSensor(keyArg(rest));
+      if (idx < 0) Serial.println("No monitored sensor with that key.");
+      else removeSensor(idx);
+    } else if (rest.length() && isDigit(rest[0])) {
+      removeSensor(rest.toInt());
+    } else {
+      Serial.println("Usage: remove <idx>|<key>");
+    }
+  }
   else if (cmd == "monitor") {
     rest.toLowerCase();
     if (rest == "on") {
@@ -1984,7 +2288,10 @@ void handleCommand(String line) {
       else {
         monitoring = true;
         monitorStartMs = millis();                       // start of the "lost sensor" grace period
-        for (auto& sn : sensors) { sn.alarmActive &= (uint8_t)~AL_LOST; sn.acked &= (uint8_t)~AL_LOST; sn.muted = false; }
+        for (auto& sn : sensors) {
+          if (sn.alarmActive & AL_LOST) logClear(sn.addr.c_str(), AL_LOST);
+          sn.alarmActive &= (uint8_t)~AL_LOST; sn.acked &= (uint8_t)~AL_LOST; sn.muted = false;
+        }
         Serial.println("Monitoring ON");
       }
     } else if (rest == "off") {
@@ -2031,11 +2338,13 @@ void handleCommand(String line) {
   else if (cmd == "rpt") remoteCommand(TXT_RPT, rest);
   else if (cmd == "save") { saveSensors(); Serial.println("Saved."); }
   else if (cmd == "clear") {
+    for (auto& sn : sensors) logCloseSensor(sn.addr);
     portENTER_CRITICAL(&mux);
     sensors.clear();
     portEXIT_CRITICAL(&mux);
     saveSensors();
     Serial.println("Cleared.");
+    guiNote("All sensors removed");
   }
   else if (cmd == "help") printHelp();
   else Serial.println("Unknown command. Type 'help'.");
@@ -2061,8 +2370,33 @@ static_assert(AL_HIGH_P == 0x01 && AL_LOW_P == 0x02 && AL_LOSS == 0x04 && AL_HIG
               "GUI_ALARM_NAME / GUI_ALARM_WORD in wheelstat_gui.h follow these bit numbers");
 
 static const uint32_t GUI_PUBLISH_MS = 500;
+static const uint32_t STATUS_GRACE_MS = 8000;   // after start-up, before a missing RF unit counts as a fault
 GuiSnapshot guiBuild;            // global: too big for loop()'s stack
 uint32_t    guiLastPublish = 0;
+
+// The unit fault for the header: RF unit not answering (nothing is read without it), or the
+// repeater lost while it is expected (mode ON, or it was heard since start-up). A new fault is
+// logged and flashes on the screen until acknowledged; "" = none.
+void serviceStatus() {
+  static bool rptWasHeard = false;
+  RepeaterState rs = repeaterState();
+  if (rs == RS_ACTIVE) rptWasHeard = true;
+  if (rs == RS_DISABLED || rs == RS_UNPAIRED) rptWasHeard = false;
+
+  const char* err = "";
+  const char* who = "";
+  const char* what = "";
+  if (WS_ENABLE_LINK && !rfUnitConnected() && millis() > STATUS_GRACE_MS) {
+    err = "RF unit not connected"; who = "RF unit"; what = "NOT CONNECTED";
+  } else if (rs == RS_SEARCHING && (rptMode == RPT_ON || rptWasHeard)) {
+    err = "Repeater not heard"; who = "Repeater"; what = "NOT HEARD";
+  }
+  if (strcmp(err, statusErr) == 0) return;
+  if (statusErr[0]) logClear("", 0);
+  strlcpy(statusErr, err, sizeof(statusErr));
+  statusAcked = false;
+  if (err[0]) logRaise("", 0, who, what, err);
+}
 
 void guiPublish() {
   GuiSnapshot& g = guiBuild;
@@ -2078,6 +2412,119 @@ void guiPublish() {
   if (!monitoring) { strlcpy(g.status, "Monitoring OFF", sizeof(g.status)); g.statusWarn = true; }
   // Without the RF unit no tyre is read at all: that outranks everything else
   if (WS_ENABLE_LINK && !rfUnitConnected()) { strlcpy(g.status, "RF unit not connected", sizeof(g.status)); g.statusWarn = true; }
+  g.statusError = statusErr[0] != 0;
+  g.statusFlash = g.statusError && !statusAcked;
+  if (g.statusError) {
+    strlcpy(g.status, statusErr, sizeof(g.status));
+    if (g.statusFlash) strlcat(g.status, " - tap", sizeof(g.status));
+  }
+
+  // Settings
+  g.radioMode    = (uint8_t)(((radioMode & WS_RADIO_BLE) ? 1 : 0) | ((radioMode & WS_RADIO_433) ? 2 : 0));
+  g.filterOn     = prefixFilter;
+  g.vehType      = vehType;
+  g.trailerAxles = trailerAxles;
+  g.spares       = spareTyres;
+  g.wizardReq    = wizardReq;
+  g.uptimeS      = millis() / 1000;
+  const Limits def = Limits();
+  const float cur[7] = { lim.highPsi, lim.lowPsi, lim.lossPsiMin, lim.highTempC, lim.lowBattV, lim.lowRssiDbm, lim.lostSec };
+  const float dv[7]  = { def.highPsi, def.lowPsi, def.lossPsiMin, def.highTempC, def.lowBattV, def.lowRssiDbm, def.lostSec };
+  for (int i = 0; i < 7; i++) { g.lim[i] = cur[i]; g.limDef[i] = dv[i]; }
+
+  // RF unit
+  RfUnitInfo r;
+  RepeaterInfo rp;
+  Discovered disc[MAX_DISCOVERED];
+  RepeaterMode rm;
+  portENTER_CRITICAL(&mux);
+  r = rfu;
+  rp = rpt;
+  rm = rptMode;
+  memcpy(disc, seenRpt, sizeof(disc));
+  portEXIT_CRITICAL(&mux);
+  uint32_t now = millis();
+  g.link        = WS_ENABLE_LINK;
+  g.rfConn      = WS_ENABLE_LINK && rfUnitConnected();
+  g.rfUpS       = r.uptimeS;
+  g.rfRadio     = r.lastHbMs ? (uint8_t)(((r.radioMode & WS_RADIO_BLE) ? 1 : 0) | ((r.radioMode & WS_RADIO_433) ? 2 : 0)) : 0;
+  g.rfBleOk     = r.flags & WS_FLAG_BLE_OK;
+  g.rf433Ok     = r.flags & WS_FLAG_RF433_OK;
+  g.rfFilterOff = r.flags & WS_FLAG_FILTER_OFF;
+  g.rfSensors   = r.sensorsSeen;
+  g.rfAgeS      = r.lastTpmsAgeS;
+
+  // Repeater
+  g.rptMode      = (uint8_t)rm;
+  g.rptState     = (uint8_t)repeaterState();
+  g.rptPaired    = rp.paired;
+  strlcpy(g.rptName, rp.name, sizeof(g.rptName));
+  strlcpy(g.rptMac, rp.paired ? macToStr(rp.mac).c_str() : "", sizeof(g.rptMac));
+  g.rptAgeS      = rp.lastHeard ? (now - rp.lastHeard) / 1000 : 0xFFFFFFFF;
+  g.rptUpS       = rp.uptimeS;
+  g.rptRadio     = (rp.lastHeard && rp.uptimeS) ? (uint8_t)(((rp.radioMode & WS_RADIO_BLE) ? 1 : 0) | ((rp.radioMode & WS_RADIO_433) ? 2 : 0)) : 0;
+  g.rptBleOk     = rp.flags & WS_FLAG_BLE_OK;
+  g.rpt433Ok     = rp.flags & WS_FLAG_RF433_OK;
+  g.rptFilterOff = rp.flags & WS_FLAG_FILTER_OFF;
+  g.rptSensors   = rp.sensorsSeen;
+  g.rptRssi      = rp.rssi;
+  g.rptMv        = rp.supplyMv;
+  g.rptScanSeq   = rptScanSeq;
+  g.rptCount = 0;
+  for (size_t i = 0; i < MAX_DISCOVERED && g.rptCount < WS_GUI_MAX_RPT; i++) {
+    if (!disc[i].used) continue;
+    GuiRpt& o = g.rptList[g.rptCount++];
+    o.slot = (uint8_t)i;
+    strlcpy(o.mac, macToStr(disc[i].mac).c_str(), sizeof(o.mac));
+    strlcpy(o.name, disc[i].name, sizeof(o.name));
+    o.rssi = disc[i].rssi;
+    uint32_t age = (now - disc[i].lastHeard) / 1000;
+    o.ageS = age > 0xFFFF ? 0xFFFF : (uint16_t)age;
+    o.paired = rp.paired && macEq(disc[i].mac, rp.mac);
+  }
+
+  // Last scan: one row per key (heard directly and through the repeater = one row), TPMS
+  // sensors first, then by signal. 'found' only changes during a scan, which runs in loop().
+  g.foundSeq = foundSeq;
+  g.foundCount = 0;
+  g.foundTotal = 0;
+  for (size_t i = 0; i < found.size(); i++) {
+    const FoundDevice& f = found[i];
+    int k = -1;
+    for (uint8_t j = 0; j < g.foundCount; j++) if (f.addr == g.found[j].key) k = j;
+    const char* via = f.via == VIA_RPT ? "RPT" : "LOCAL";
+    if (k >= 0) {
+      GuiFound& o = g.found[k];
+      if (strcmp(o.via, via) != 0) strlcpy(o.via, "LOCAL+RPT", sizeof(o.via));
+      if (f.rssi > o.rssi) o.rssi = (int8_t)f.rssi;
+      if (!o.name[0] && f.name.length()) strlcpy(o.name, f.name.c_str(), sizeof(o.name));
+      if (f.family != FAM_NONE && !o.tpms) { o.tpms = true; strlcpy(o.family, familyName(f.family), sizeof(o.family)); }
+      continue;
+    }
+    g.foundTotal++;
+    if (g.foundCount >= WS_GUI_MAX_FOUND) continue;
+    GuiFound& o = g.found[g.foundCount++];
+    strlcpy(o.key, f.addr.c_str(), sizeof(o.key));
+    strlcpy(o.name, f.name.c_str(), sizeof(o.name));
+    strlcpy(o.family, familyName(f.family), sizeof(o.family));
+    strlcpy(o.via, via, sizeof(o.via));
+    strlcpy(o.radio, f.radio == WS_RADIO_433 ? "433" : "BLE", sizeof(o.radio));
+    o.rssi = (int8_t)f.rssi;
+    o.tpms = f.family != FAM_NONE;
+    o.sensor = (int8_t)findSensor(f.addr);
+  }
+  for (uint8_t a = 1; a < g.foundCount; a++) {           // insertion sort: few rows
+    GuiFound x = g.found[a];
+    int b = a - 1;
+    while (b >= 0 && ((x.tpms && !g.found[b].tpms) || (x.tpms == g.found[b].tpms && x.rssi > g.found[b].rssi))) {
+      g.found[b + 1] = g.found[b];
+      b--;
+    }
+    g.found[b + 1] = x;
+  }
+
+  g.noteSeq = noteSeq;
+  strlcpy(g.note, noteText, sizeof(g.note));
 
   g.count = 0;
   for (size_t i = 0; i < sensors.size() && g.count < WS_GUI_MAX_TYRES; i++) {
@@ -2119,11 +2566,13 @@ void guiPublish() {
     }
   }
   guiSubmit(g);
+  if (alarmLog.seq != logSubmitted && guiSubmitLog(alarmLog)) logSubmitted = alarmLog.seq;
 }
 
 void guiService() {
+  serviceStatus();                   // the unit fault is logged with or without a screen
   if (!WS_ENABLE_GUI) return;        // no screen on this build
-  char cmd[48];
+  char cmd[WS_GUI_CMD_LEN];
   if (guiTakeCommand(cmd, sizeof(cmd))) {
     Serial.printf("> %s   (touchscreen)\n", cmd);
     handleCommand(String(cmd));
@@ -2148,6 +2597,8 @@ void setup() {
   loadRepeater();
   loadLimits();
   loadRadio();
+  loadVehicle();
+  memset(&alarmLog, 0, sizeof(alarmLog));
   cmdCounter = (uint8_t)random(256);   // hardware RNG: a restart does not repeat the last command id
   bool haveScreen = guiBegin();   // touchscreen (false on boards without one)
   startEspNow();   // before BLE init; both radios share the 2.4 GHz front end

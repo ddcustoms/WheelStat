@@ -2,9 +2,6 @@
 
 How to set up WheelStat and use it day to day, on the touchscreen or the serial console.
 
-> [!NOTE]
-> The touchscreen menus, setup wizard, wheel picture and alarm log are new and in their first round of hardware testing. Details on screen may differ slightly from this guide until testing is finished.
-
 - [First start: the setup wizard](#first-start-the-setup-wizard)
 - [The main screen](#the-main-screen)
 - [Alarms](#alarms)

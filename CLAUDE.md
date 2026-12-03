@@ -8,6 +8,8 @@ DIY tyre-pressure monitor for a 4WD plus caravan (10 tyres: 4 + 4 + a spare each
 - `wheelstat_repeater/` - caravan unit (plain ESP32 or ESP32-C3 with external antenna). Listens on BLE and/or 433 MHz (CC1101), forwards raw sensor payloads over ESP-NOW, sends a heartbeat every 5 s.
 - `wheelstat_rfunit/` - the display unit's own receiver (2026-12-03): a separate ESP32 (plain ESP32 for now; a small board with an external antenna, e.g. XIAO ESP32-C3, later) with BLE + CC1101, wired to the Waveshare's onboard RS485. Needed because the Waveshare board has no free GPIOs for a CC1101 (its DI0/DI1/DO0/DO1 terminals are opto-isolated); it also keeps BLE off the S3 so its radio serves Wi-Fi and ESP-NOW. Same scanning code as the repeater (`wheelstat_relay.h`), different transport (`wheelstat_link.h`).
 - Web UI variant of the display unit: git branch `main-wh`. There, `wheelstat_scanner/` also has `wheelstat_web.h` (Wi-Fi AP + web page) and `wheelstat_load.h` (load monitor), and the sketch prints through `Con` instead of `Serial`. Merge `main` into `main-wh` after changing shared code on `main`.
+- Branches (2026-12-03): `main` = the touchscreen version (fast-forwarded from `main-gui`, which is kept but no longer developed separately). `main-wh` = the web variant, rebuilt on top of it.
+- User documentation (2026-12-03): `README.md`, `CONTRIBUTING.md` and `docs/` (hardware, bom, flashing, sensors, operation, troubleshooting). Update them when pins, commands, board settings, defaults or supported sensors change. The power-supply warning stays until the user's dedicated supply is finished.
 - `wheelstat_emulator/` - fake BLE TPMS sensor (ac:15:85 MAC, sweeps pressure and temperature over a 3 minute cycle) for testing the other two.
 - Shared headers are copied into each sketch folder that needs them, so keep the copies identical: `wheelstat_filter.h`, `wheelstat_proto.h` and `wheelstat_433.h` (scanner + repeater + rfunit), `wheelstat_relay.h` (repeater + rfunit), `wheelstat_link.h` (scanner + rfunit). `wheelstat_decoders.h` is scanner only.
 - Compile check without the IDE: `arduino-cli` ships with the Arduino IDE at `C:\Program Files\Arduino IDE\resources\app\lib\backend\resources\arduino-cli.exe`; use `--config-file %USERPROFILE%\.arduinoIDE\arduino-cli.yaml --fqbn esp32:esp32:esp32:PartitionScheme=huge_app` (BLE + Wi-Fi is ~1.6 MB, too big for the default partition; same in the IDE: Tools > Partition Scheme > Huge APP) and a `--build-path` outside the project. Add `--build-property "compiler.cpp.extra_flags=-DWS_ENABLE_433=0"` to build without RadioLib. The first build takes 10+ minutes. There is no host C++ compiler.
@@ -58,7 +60,7 @@ Done:
   - Load monitor: `load`, `load reset`, `load save`. An esp_timer samples every second: CPU % per core (idle run-time counters, core 3.x only), free heap / largest block, stack high-water marks (loop, web, rf433); plus rx queue peak/drops, slowest web request, web command wait, phones connected. Worst values are saved in flash (`loadpk`) every 10 min when worse, hourly otherwise.
   - No PIN on settings changes: anyone with the Wi-Fi password can change limits.
 
-- Touchscreen UI (branch `main-gui` only, started 2026-12-02), for the Waveshare ESP32-S3-Touch-LCD-5B (1024x600, landscape):
+- Touchscreen UI (started 2026-12-02 on `main-gui`; `main-gui` became `main` on 2026-12-03 after the user's hardware test), for the Waveshare ESP32-S3-Touch-LCD-5B (1024x600, landscape):
   - Libraries: lvgl 8.4.0, ESP32_Display_Panel 2.0.0, ESP32_IO_Expander 2.0.0, esp-lib-utils 0.2.3. These were installed with arduino-cli.
   - Files in `wheelstat_scanner/`, all on `main-gui`:
     - `wheelstat_gui_cfg.h`: the `WS_ENABLE_GUI` switch. It is 1 only when `CONFIG_IDF_TARGET_ESP32S3`, so a plain ESP32 build needs no LVGL.
@@ -70,7 +72,7 @@ Done:
   - S3 build: `--fqbn "esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M,PartitionScheme=app3M_fat9M_16MB"`, build path `...\wheelstat-build\scanner-s3`.
   - Threading: `loop()` calls `guiService()`.
     - Every 500 ms it publishes a plain-data `GuiSnapshot` (`guiPublish` -> `guiSubmit`, under a FreeRTOS mutex).
-    - It runs touch commands taken from a one-slot buffer (`guiTakeCommand` -> `handleCommand`).
+    - It runs touch commands taken from a queue (`guiTakeCommand` -> `handleCommand`), one per `loop()` pass.
     - An `lv_timer` (250 ms) in the LVGL port task copies the snapshot and updates the widgets.
     - The UI never touches `sensors` or the settings.
   - Layout: an overhead view with the vehicles driving left.
@@ -85,8 +87,16 @@ Done:
     - Shows every active alarm with its detail and when it was raised.
     - Closed with Close. It does not cover the alarm bar.
   - With a screen fitted, monitoring starts at power-up when sensors are saved.
-  - Setup (adding, naming, `assign`, `pos`) is still serial-only.
-  - Not run on hardware yet. Things to check: colours and contrast, touch, screen drift with BLE/ESP-NOW busy (bounce buffer `width*10` from the board config; LVGL anti-tearing mode left at 0), and Serial over USB (the IDE's USB CDC On Boot setting).
+  - Menus, wizard, log (2026-12-03, `main-gui`):
+    - `wheelstat_gui_menu.h` (included by `wheelstat_gui.h`): Menu overlay with tabs Display / RF unit / Repeater / Sensors / Limits / Log; scan results; wheel picture (`asOpen`); setup wizard (`wzOpen`). On/off settings are `lv_switch` (green when on), choices are one-checked `lv_btnmatrix` segments. A control keeps the user's choice for `GUI_HOLD_MS` (repeater settings `GUI_HOLD_RPT_MS`, its heartbeat is 5 s) before following the snapshot again.
+    - Every touch action is a serial command through a 12-slot queue (`guiSendCommand`, 72 chars). The snapshot grew: settings, limits + defaults, RF unit / repeater state, heard repeaters (`GuiRpt.slot` = `repeater add` index), last scan (`GuiFound`, one row per key, TPMS first, max 30, `foundSeq`), `note` (toast text from `guiNote()`).
+    - New commands: `place <key> car|trailer|none [pos]` (adds if needed, sets vehicle + position, moves a sensor already on that wheel to not placed, starts monitoring), `vehicle [bike|car|car+trailer] [axles] [spare|nospare]` (saved `vtype`/`taxles`/`spares`; `VT_*` in `wheelstat_gui.h`, append only), `wizard`, `log [clear]`, `ack status`, `remove <key>`.
+    - Centre positions for bikes: `POS_CENTER` 10.. (1C = Front, 2C = Rear); `POS_MAX` is now 13. A bike uses `VEH_CAR`; `vehicleName()` says "Bike".
+    - Wizard opens on the first snapshot while `vehType` is `VT_NONE`: vehicle (trailer axles, spares) -> repeater yes/no + pair -> radios -> save (sends `vehicle`, `repeater auto|off`, `radio`, `filter on`, optional `limit default`, `monitor on`, `rpt radio`) -> "scan now?". Skip saves only the vehicle type.
+    - Alarm pop-up: red banner with the newest alarm (48 pt), Acknowledge button, closes by itself when the tyre has no alarms left (only if it showed one).
+    - Header status: `serviceStatus()` raises a unit fault ("RF unit not connected" after 8 s, or "Repeater not heard" when mode ON or it was heard since start-up). It flashes red until tapped (`ack status`; plain `ack` also acknowledges it). Tapping a non-flashing status opens the matching menu tab.
+    - Alarm log: `GuiLog` ring of 40 in RAM (lost at restart), raised / acknowledged / cleared times per alarm, unit faults with bit 0 and key "". Handed to the UI with `guiSubmitLog` only when `seq` changes.
+  - Tested on hardware by the user (2026-12-03): menus, wizard, wheel picture, alarm banner, status flash and alarm log all work.
 
 - RF unit over RS485 (2026-12-03, on `main-gui`):
   - Waveshare 5B facts from its schematic (V1.2): one USB-C, the S3's native USB (GPIO19/20), so the IDE needs USB CDC On Boot: Enabled for Serial. RS485 is an SP3485 with automatic direction: RO -> GPIO43, DI <- GPIO44 (swapped vs UART0 defaults), terminals 485_A / 485_B, 120R switch SW2. CAN (TJA1051) is GPIO15/16. CH422G EXIO1 TP_RST, EXIO2 backlight, EXIO3 LCD_RST, EXIO4 SD_CS, EXIO0/EXIO5 = isolated inputs DI0/DI1 (there is no USB_SEL on this board).
@@ -104,9 +114,10 @@ Done:
   - Relay core also: tracking table 48 devices, a forward task (20 ms) instead of forwarding from `loop()`, filter off forwards devices without manufacturer data and keeps the last advertised name.
   - RS485 termination: the Waveshare's automatic-direction circuit drives only the 0 bits and relies on bias resistors for 1s, so a 120R load may make 1s unreadable. Start with no termination (Waveshare SW2 off, no 120R on the module); `rfunit` shows bad-frame counts.
 
+  - RS485 receive fix (2026-12-03, verified on hardware: all three units talk): GPIO43 is UART0's TX pin and the ESP-IDF 5.x UART driver only routes its input to UART1, leaving UART0 driving it high. `wsLinkClaimRxPin()` makes the RX pin a plain GPIO input after `begin()`. The user's RF unit module is a TTL485 V2 (automatic direction, no DE/RE; its TXD/RXD labels needed swapping). Display `rfunit` shows bytes received / own polls heard back and a diagnosis; `rfunit swap` exchanges RX/TX for a test (not saved).
+
 Not verified yet:
-- Remote console (`rf` / `rpt`) and v6 names: compiled only; never run.
-- RF unit link: compiled only; never run. Unknown: whether the Waveshare auto-direction circuit works at 115200 with the MAX3485 module, and whether the module needs its 120R removed.
+- Remote console (`rf` / `rpt`) and v6 names: the link works on hardware; `rf` / `rpt` output not confirmed by the user yet.
 - Nothing has run on hardware. User has RadioLib 8.0.0; 8.x uses `begin(ConfigFSK_t)` (Hz/bps integers) and `setIrqAction`, 6.x/7.x the float `begin()` and `setPacketReceivedAction` (switched on `RADIOLIB_VERSION_MAJOR` in `wheelstat_433.h`). Only the 8.x branch has been compiled.
 - LyTPMS decoder (`decodeLyTpms`) handles the sensors used with the "LYTPMS" app. Frames are 17 bytes and start with `ac 00`; the payload `p` follows.
   - Pressure: `p[1]` plus bit 8 in `p[6]`, times 0.03144 bar, gauge. The user checked it: `3f` read 1.98 bar against a 2.0 bar gauge.
@@ -119,8 +130,6 @@ Not verified yet:
 
 ## Next steps
 
-- Flash the RF unit (plain ESP32 + MAX3485), wire A/B/GND to the Waveshare, check `rfunit` shows CONNECTED with no bad frames and that `rf status` prints the RF unit's report on the display.
-- Reflash the repeater (v6) and check `rpt status` from the display.
 - Wire a CC1101 to the RF unit and check `radio` there reports "listening".
 - Identify the 433 sensor (SDR + rtl_433), set its profile, write the decoder.
 

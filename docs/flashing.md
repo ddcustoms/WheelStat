@@ -43,11 +43,9 @@ Note the following:
 
 ```powershell
 git clone https://github.com/ddcustoms/WheelStat.git
-cd WheelStat
-git checkout main-gui
 ```
 
-You can also download the ZIP of the `main-gui` branch from GitHub. Open each sketch's `.ino` file in the Arduino IDE. The other files in the folder open as tabs.
+You can also download the ZIP of the `main` branch from GitHub. Open each sketch's `.ino` file in the Arduino IDE. The other files in the folder open as tabs.
 
 ## Board settings
 

@@ -2,28 +2,42 @@
 // WheelStat touchscreen UI: Waveshare ESP32-S3-Touch-LCD-5B (1024x600, landscape),
 // LVGL 8.4 + ESP32_Display_Panel 2.x (board config in esp_panel_board_supported_conf.h).
 //
-// Threads: loop() publishes a GuiSnapshot (plain data, no Strings) with guiSubmit(); an lv_timer
-// running in the LVGL task copies it and updates the screen. Touch actions go back to loop() as
-// command text (guiTakeCommand -> handleCommand), so the UI never touches the sensor table or
-// settings itself and behaves exactly like the serial commands.
+// Threads: loop() publishes a GuiSnapshot (plain data, no Strings) with guiSubmit() and the alarm
+// log with guiSubmitLog(); an lv_timer running in the LVGL task copies them and updates the
+// screen. Touch actions go back to loop() as command text through a small queue (guiTakeCommand
+// -> handleCommand), so the UI never touches the sensor table or settings itself and behaves
+// exactly like the serial commands.
 //
-// Layout: wheels seen from above with the vehicles driving to the left. Columns run left to right:
-// car axle 1 (front) .. car spare, then trailer axle 1 .. trailer spare, then tyres not yet placed.
-// The top row is the right-hand side, so car front right is top left and trailer rear left is
-// bottom right. Columns shrink to fit; when more than GUI_MAX_COLS are needed the vehicles are
-// split over pages (< > in the header).
+// Main screen: wheels seen from above with the vehicles driving to the left. Columns run left to
+// right: car axle 1 (front) .. car spare, then trailer axle 1 .. trailer spare, then tyres not
+// yet placed. The top row is the right-hand side, so car front right is top left. Columns shrink
+// to fit; when more than GUI_MAX_COLS are needed the vehicles are split over pages (< >).
+//
+// Menu (header button): tabs Display / RF unit / Repeater / Sensors / Limits / Log. On/off
+// settings are switches; choices (radios, repeater mode) are segmented buttons. Scan results and
+// the Sensors list open a picture of the vehicle: tap a wheel to put the sensor there.
+// First boot (no vehicle set up yet) opens a setup wizard; "wizard" on serial opens it again.
 #include "wheelstat_gui_cfg.h"
 #include <Arduino.h>
 
-#define WS_GUI_MAX_TYRES 12
-#define WS_GUI_TEXT_LEN  48
-#define WS_GUI_KEY_LEN   24
+#define WS_GUI_MAX_TYRES  12
+#define WS_GUI_TEXT_LEN   48
+#define WS_GUI_KEY_LEN    24
+#define WS_GUI_MAX_FOUND  30
+#define WS_GUI_MAX_RPT    6
+#define WS_GUI_CMD_LEN    72
+#define WS_GUI_CMDQ       12
+#define WS_LOG_LEN        40
+#define WS_GUI_POS_CENTER 10   // first centre position (bikes), same as POS_CENTER in the sketch (checked there)
+
+// Vehicle set-ups. Saved in flash as a number: append only.
+enum GuiVehType : uint8_t { VT_NONE = 0, VT_BIKE = 1, VT_CAR = 2, VT_CAR_TRAILER = 3 };
 
 // One tyre as the UI sees it. Alarm bit numbers follow the sketch's AlarmBit (checked there).
 struct GuiTyre {
   uint8_t  idx;                 // index in the sketch's sensor list (for "ack <idx> ...")
-  uint8_t  vehicle;             // 0 none, 1 car, 2 trailer
-  uint8_t  pos;                 // 0 none, 1 spare, 2 + (axle - 1) * 2 + (right ? 1 : 0)
+  uint8_t  vehicle;             // 0 none, 1 car (or bike), 2 trailer
+  uint8_t  pos;                 // 0 none, 1 spare, 2 + (axle - 1) * 2 + (right ? 1 : 0), 10.. centre
   uint8_t  alarms;              // active alarms (AlarmBit mask)
   uint8_t  acked;               // acknowledged alarms
   bool     seen;                // heard at least once
@@ -43,15 +57,106 @@ struct GuiTyre {
   char     alarmText[8][WS_GUI_TEXT_LEN];
 };
 
+// A device from the last scan (one row per key; heard directly and/or through the repeater)
+struct GuiFound {
+  char    key[WS_GUI_KEY_LEN];
+  char    name[17];             // advertised BLE name ("" if none)
+  char    family[20];
+  char    via[12];              // "LOCAL", "RPT" or "LOCAL+RPT"
+  char    radio[4];             // "BLE" or "433"
+  int8_t  rssi;
+  bool    tpms;                 // recognised as a TPMS sensor
+  int8_t  sensor;               // index in t[] when already monitored, else -1
+};
+
+// A repeater heard on the air (for pairing)
+struct GuiRpt {
+  uint8_t  slot;                // index for "repeater add <idx>"
+  char     mac[18];
+  char     name[13];
+  int8_t   rssi;
+  uint16_t ageS;
+  bool     paired;
+};
+
 struct GuiSnapshot {
   uint32_t seq;
   uint8_t  count;
   bool     monitoring;
   bool     statusWarn;          // show the status text in amber
+  bool     statusError;         // RF unit or repeater fault: the status box flashes...
+  bool     statusFlash;         // ...until it is tapped ("ack status")
   uint32_t staleMs;             // a reading older than this is stale
   char     status[48];          // header status, e.g. "Repeater OK"
   GuiTyre  t[WS_GUI_MAX_TYRES];
+
+  // Settings
+  uint8_t  radioMode;           // 1 BLE, 2 433, 3 both
+  bool     filterOn;            // TPMS filter (scan lists only recognised sensors)
+  uint8_t  vehType;             // GuiVehType; VT_NONE = not set up yet (wizard)
+  uint8_t  trailerAxles;
+  bool     spares;
+  uint8_t  wizardReq;           // changes when "wizard" is typed: show the setup wizard
+  float    lim[7];              // alarm limits, NAN = off (order: GUI_LIMIT_WORD)
+  float    limDef[7];           // their defaults
+  uint32_t uptimeS;
+
+  // RF unit (builds that receive through it)
+  bool     link;
+  bool     rfConn;
+  uint32_t rfUpS;
+  uint8_t  rfRadio;             // what the RF unit reports (0 = no heartbeat yet)
+  bool     rfBleOk, rf433Ok, rfFilterOff;
+  uint8_t  rfSensors;
+  uint16_t rfAgeS;              // newest TPMS packet, 0xFFFF = none
+
+  // Repeater
+  uint8_t  rptMode;             // 0 off, 1 auto, 2 on
+  uint8_t  rptState;            // 0 disabled, 1 not paired, 2 searching, 3 active
+  bool     rptPaired;
+  char     rptName[13];
+  char     rptMac[18];
+  uint32_t rptAgeS;             // since last heard, 0xFFFFFFFF = never
+  uint32_t rptUpS;
+  uint8_t  rptRadio;            // what the repeater reports (0 = no heartbeat yet)
+  bool     rptBleOk, rpt433Ok, rptFilterOff;
+  uint8_t  rptSensors;
+  int8_t   rptRssi;
+  uint16_t rptMv;
+  uint8_t  rptCount;
+  GuiRpt   rptList[WS_GUI_MAX_RPT];
+  uint32_t rptScanSeq;          // changes when "repeater scan" finishes
+
+  // Last scan
+  uint32_t foundSeq;            // changes when a scan finishes
+  uint8_t  foundCount;
+  uint8_t  foundTotal;          // before the cap
+  GuiFound found[WS_GUI_MAX_FOUND];
+
+  // Message for the user from the last command (shown for a few seconds)
+  uint32_t noteSeq;
+  char     note[100];
 };
+
+// Alarm log since start-up: when each alarm was raised, acknowledged and cleared
+struct GuiLogEntry {
+  uint32_t raisedMs, ackedMs, clearedMs;
+  bool     acked, cleared;
+  uint8_t  bit;                 // AlarmBit; 0 = unit fault (RF unit / repeater)
+  char     key[WS_GUI_KEY_LEN]; // sensor key, "" for unit faults
+  char     who[40];             // "Car Axle 1 Right", "Repeater"
+  char     what[24];            // "LOW PRESSURE"
+  char     detail[WS_GUI_TEXT_LEN];
+};
+struct GuiLog {
+  uint32_t    seq;
+  uint8_t     count, head;      // ring buffer: head = next slot to write
+  GuiLogEntry e[WS_LOG_LEN];
+};
+// i = 0 is the oldest entry
+inline const GuiLogEntry& guiLogAt(const GuiLog& l, uint8_t i) {
+  return l.e[(l.head + WS_LOG_LEN - l.count + i) % WS_LOG_LEN];
+}
 
 // Alarm names by bit number, same order as AlarmBit in the sketch
 static const char* const GUI_ALARM_NAME[8] = {
@@ -60,6 +165,9 @@ static const char* const GUI_ALARM_NAME[8] = {
 // Words "ack <idx> <word>" understands, same order
 static const char* const GUI_ALARM_WORD[8] = {
   "high", "low", "loss", "temp", "batt", "signal", "flag", "lost" };
+
+// Alarm limits as "limit <word> <value|off>" names them (order of GuiSnapshot::lim)
+static const char* const GUI_LIMIT_WORD[7] = { "high", "low", "loss", "temp", "batt", "signal", "lost" };
 
 #if WS_ENABLE_GUI
 
@@ -74,9 +182,13 @@ static const uint32_t GUI_COL_TILE    = 0xF4F4F4;
 static const uint32_t GUI_COL_TILE_AL = 0xFFE0E0;  // alarm highlight
 static const uint32_t GUI_COL_HEADER  = 0xBDBDBD;
 static const uint32_t GUI_COL_TEXT    = 0x000000;  // normal
+static const uint32_t GUI_COL_DIM     = 0x555555;  // secondary text
 static const uint32_t GUI_COL_STALE   = 0xC87800;  // amber, dark enough to read on light grey
 static const uint32_t GUI_COL_ALARM   = 0xD00000;  // red
 static const uint32_t GUI_COL_BUTTON  = 0x505050;
+static const uint32_t GUI_COL_ON      = 0x34C759;  // switch "on" green
+static const uint32_t GUI_COL_PANEL   = 0xFFFFFF;
+static const uint32_t GUI_COL_BODY    = 0x9AA4AE;  // vehicle body in the wheel picture
 
 static const int GUI_W          = 1024;
 static const int GUI_H          = 600;
@@ -91,8 +203,13 @@ static const int GUI_MIN_TILE_W = 150;   // narrower than this and the vehicles 
 static const int GUI_MAX_TILE_W = 300;   // wider than this looks empty
 static const int GUI_MAX_COLS   =
   (GUI_W - 2 * GUI_MARGIN - 2 * GUI_GROUP_GAP + GUI_COL_GAP) / (GUI_MIN_TILE_W + GUI_COL_GAP);
-static const uint32_t GUI_TICK_MS    = 250;
+static const int GUI_OVL_H      = GUI_H - GUI_BAR_H;   // overlays leave the alarm bar usable
+static const uint32_t GUI_TICK_MS     = 250;
 static const uint32_t GUI_ACK_WAIT_MS = 5000;  // hide an alarm this long after a tap while loop() catches up
+static const uint32_t GUI_HOLD_MS     = 4000;  // a control keeps the user's choice this long while loop() applies it
+static const uint32_t GUI_HOLD_RPT_MS = 12000; // repeater settings come back in its 5 s heartbeat
+static const uint32_t GUI_SCAN_SEC    = 10;
+static const uint32_t GUI_TOAST_MS    = 5000;
 
 // ------------------------------------------------------------------
 // Data exchange with loop()
@@ -100,10 +217,12 @@ static const uint32_t GUI_ACK_WAIT_MS = 5000;  // hide an alarm this long after 
 static SemaphoreHandle_t guiSnapMux = nullptr;
 static GuiSnapshot guiShared;       // written by loop() (guiSubmit), read by the LVGL timer
 static GuiSnapshot guiView;         // the LVGL task's own copy
+static GuiLog      guiLogShared;    // same for the alarm log
+static GuiLog      guiLogView;
 static portMUX_TYPE guiCmdMux = portMUX_INITIALIZER_UNLOCKED;
-static char guiCmd[48];
-static bool guiCmdPending = false;
-static bool guiReady = false;
+static char     guiCmdQ[WS_GUI_CMDQ][WS_GUI_CMD_LEN];
+static uint8_t  guiCmdHead = 0, guiCmdCount = 0;
+static bool     guiReady = false;
 
 // loop(): hand over the latest data (copied; never blocks for long)
 void guiSubmit(const GuiSnapshot& s) {
@@ -114,24 +233,45 @@ void guiSubmit(const GuiSnapshot& s) {
   }
 }
 
-// loop(): a command from a touch action, if any
+// loop(): hand over the alarm log when it changed
+bool guiSubmitLog(const GuiLog& l) {
+  if (!guiReady) return true;
+  if (xSemaphoreTake(guiSnapMux, pdMS_TO_TICKS(20)) != pdTRUE) return false;
+  memcpy(&guiLogShared, &l, sizeof(GuiLog));
+  xSemaphoreGive(guiSnapMux);
+  return true;
+}
+
+// loop(): the next command from a touch action, if any (oldest first)
 bool guiTakeCommand(char* out, size_t n) {
   bool got = false;
   portENTER_CRITICAL(&guiCmdMux);
-  if (guiCmdPending) {
-    strlcpy(out, guiCmd, n);
-    guiCmdPending = false;
+  if (guiCmdCount) {
+    strlcpy(out, guiCmdQ[guiCmdHead], n);
+    guiCmdHead = (uint8_t)((guiCmdHead + 1) % WS_GUI_CMDQ);
+    guiCmdCount--;
     got = true;
   }
   portEXIT_CRITICAL(&guiCmdMux);
   return got;
 }
 
+// Queued, so a set of commands (the wizard) all arrive in order; when full the oldest goes
 static void guiSendCommand(const char* c) {
   portENTER_CRITICAL(&guiCmdMux);
-  strlcpy(guiCmd, c, sizeof(guiCmd));   // one slot: a newer tap replaces one loop() has not taken yet
-  guiCmdPending = true;
+  if (guiCmdCount >= WS_GUI_CMDQ) { guiCmdHead = (uint8_t)((guiCmdHead + 1) % WS_GUI_CMDQ); guiCmdCount--; }
+  strlcpy(guiCmdQ[(guiCmdHead + guiCmdCount) % WS_GUI_CMDQ], c, WS_GUI_CMD_LEN);
+  guiCmdCount++;
   portEXIT_CRITICAL(&guiCmdMux);
+}
+
+static void guiSendf(const char* fmt, ...) {
+  char c[WS_GUI_CMD_LEN];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(c, sizeof(c), fmt, ap);
+  va_end(ap);
+  guiSendCommand(c);
 }
 
 // ------------------------------------------------------------------
@@ -152,14 +292,17 @@ struct UiCol  { uint8_t group; int8_t top, bottom, mid; };   // tyre indices, -1
 struct UiPage { uint8_t first, count; };
 
 static lv_obj_t* uiTitle;
+static lv_obj_t* uiMenuBtn;
 static lv_obj_t* uiPrev;
 static lv_obj_t* uiNext;
 static lv_obj_t* uiPageLabel;
+static lv_obj_t* uiStatusBox;
 static lv_obj_t* uiStatus;
 static lv_obj_t* uiArea;
 static lv_obj_t* uiEmpty;
 static lv_obj_t* uiBar;
 static lv_obj_t* uiBarLabel;
+static lv_obj_t* uiToast;
 
 static UiTile   uiTiles[WS_GUI_MAX_TYRES];
 static uint8_t  uiTileCount = 0;
@@ -170,6 +313,9 @@ static uint8_t  uiPageCount = 0;
 static uint8_t  uiPage = 0;
 static uint32_t uiLayoutSig = 0;
 static bool     uiNeedRebuild = true;
+static uint32_t uiStatusAckUntil = 0;   // status box tapped: stop flashing while loop() confirms
+static uint32_t uiNoteSeq = 0;
+static uint32_t uiToastUntil = 0;
 
 // Alarm bar: which alarm it shows (tap = acknowledge that one)
 static int8_t   uiBarTyre = -1;
@@ -186,18 +332,39 @@ static uint8_t  uiPrevCount = 0;
 // Close-up window
 static lv_obj_t* popOverlay = nullptr;
 static lv_obj_t* popPanel;
+static lv_obj_t* popBanner;
+static lv_obj_t* popBannerName;
+static lv_obj_t* popBannerText;
 static lv_obj_t* popTitle;
 static lv_obj_t* popPsi;
 static lv_obj_t* popUnit;
 static lv_obj_t* popInfo;
 static lv_obj_t* popAlarms;
+static lv_obj_t* popAckBtn;
 static char      popKey[WS_GUI_KEY_LEN] = {0};
+static bool      popAlarmed = false;   // it showed an alarm: close it when the tyre is back to normal
 
 // ------------------------------------------------------------------
 // Helpers
 // ------------------------------------------------------------------
-static uint8_t guiPosAxle(uint8_t p)  { return p >= 2 ? (uint8_t)((p - 2) / 2 + 1) : 0; }
-static bool    guiPosRight(uint8_t p) { return p >= 2 && ((p - 2) & 1); }
+static bool    guiPosCenter(uint8_t p) { return p >= WS_GUI_POS_CENTER; }
+static uint8_t guiPosAxle(uint8_t p) {
+  if (guiPosCenter(p)) return (uint8_t)(p - WS_GUI_POS_CENTER + 1);
+  return p >= 2 ? (uint8_t)((p - 2) / 2 + 1) : 0;
+}
+static bool    guiPosRight(uint8_t p) { return p >= 2 && !guiPosCenter(p) && ((p - 2) & 1); }
+static uint8_t guiPosMake(uint8_t axle, bool right) { return (uint8_t)(2 + (axle - 1) * 2 + (right ? 1 : 0)); }
+static uint8_t guiPosMakeCenter(uint8_t axle) { return (uint8_t)(WS_GUI_POS_CENTER + axle - 1); }
+
+// Position as "pos"/"place" take it: "1L", "2R", "1C", "spare"
+static void uiPosCode(uint8_t p, char* out, size_t n) {
+  if (p == 1)               strlcpy(out, "spare", n);
+  else if (guiPosCenter(p)) snprintf(out, n, "%uC", (unsigned)guiPosAxle(p));
+  else if (p >= 2)          snprintf(out, n, "%u%c", (unsigned)guiPosAxle(p), guiPosRight(p) ? 'R' : 'L');
+  else                      strlcpy(out, "none", n);
+}
+
+static bool uiHeld(uint32_t until, uint32_t now) { return (int32_t)(until - now) > 0; }
 
 // Append to a fixed buffer; never runs past the end however long the text gets
 static void uiCat(char* buf, size_t cap, size_t& n, const char* fmt, ...) {
@@ -229,11 +396,12 @@ static lv_obj_t* uiBox(lv_obj_t* parent) {
   return o;
 }
 
-static lv_obj_t* uiButton(lv_obj_t* parent, const char* text, int w, int h, lv_event_cb_t cb) {
+static lv_obj_t* uiButton(lv_obj_t* parent, const char* text, int w, int h, lv_event_cb_t cb,
+                          void* user = nullptr) {
   lv_obj_t* b = lv_btn_create(parent);
   lv_obj_set_size(b, w, h);
   lv_obj_set_style_bg_color(b, lv_color_hex(GUI_COL_BUTTON), 0);
-  lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, nullptr);
+  lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, user);
   lv_obj_t* l = lv_label_create(b);
   lv_obj_set_style_text_font(l, &lv_font_montserrat_24, 0);
   lv_obj_set_style_text_color(l, lv_color_hex(0xFFFFFF), 0);
@@ -242,11 +410,123 @@ static lv_obj_t* uiButton(lv_obj_t* parent, const char* text, int w, int h, lv_e
   return b;
 }
 
+static void uiButtonText(lv_obj_t* b, const char* text) { uiSetText(lv_obj_get_child(b, 0), text); }
+
+static void uiShow(lv_obj_t* o, bool show) {
+  if (show) lv_obj_clear_flag(o, LV_OBJ_FLAG_HIDDEN);
+  else      lv_obj_add_flag(o, LV_OBJ_FLAG_HIDDEN);
+}
+
+// iPhone-style on/off switch
+static lv_obj_t* uiSwitch(lv_obj_t* parent, lv_event_cb_t cb, void* user = nullptr) {
+  lv_obj_t* s = lv_switch_create(parent);
+  lv_obj_set_size(s, 96, 50);
+  lv_obj_set_style_bg_color(s, lv_color_hex(GUI_COL_ON), LV_PART_INDICATOR | LV_STATE_CHECKED);
+  lv_obj_add_event_cb(s, cb, LV_EVENT_VALUE_CHANGED, user);
+  return s;
+}
+
+static void uiSwitchSet(lv_obj_t* s, bool on) {
+  if (on == lv_obj_has_state(s, LV_STATE_CHECKED)) return;
+  if (on) lv_obj_add_state(s, LV_STATE_CHECKED);
+  else    lv_obj_clear_state(s, LV_STATE_CHECKED);
+}
+
+static bool uiSwitchOn(lv_event_t* e) { return lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED); }
+
+// Segmented choice (one button checked); the map must stay valid (static)
+static lv_obj_t* uiSegment(lv_obj_t* parent, const char** map, int w, lv_event_cb_t cb) {
+  lv_obj_t* m = lv_btnmatrix_create(parent);
+  lv_btnmatrix_set_map(m, map);
+  lv_btnmatrix_set_btn_ctrl_all(m, LV_BTNMATRIX_CTRL_CHECKABLE);
+  lv_btnmatrix_set_one_checked(m, true);
+  lv_obj_set_size(m, w, 66);
+  lv_obj_set_style_pad_all(m, 4, 0);
+  lv_obj_set_style_text_font(m, &lv_font_montserrat_20, 0);
+  lv_obj_set_style_bg_color(m, lv_color_hex(GUI_COL_ON), LV_PART_ITEMS | LV_STATE_CHECKED);
+  lv_obj_add_event_cb(m, cb, LV_EVENT_VALUE_CHANGED, nullptr);
+  return m;
+}
+
+static void uiSegmentSet(lv_obj_t* m, int id) {
+  if (id >= 0 && lv_btnmatrix_has_btn_ctrl(m, (uint16_t)id, LV_BTNMATRIX_CTRL_CHECKED)) return;
+  lv_btnmatrix_clear_btn_ctrl_all(m, LV_BTNMATRIX_CTRL_CHECKED);
+  if (id >= 0) lv_btnmatrix_set_btn_ctrl(m, (uint16_t)id, LV_BTNMATRIX_CTRL_CHECKED);
+}
+
+static int uiSegmentGet(lv_event_t* e) {
+  return (int)lv_btnmatrix_get_selected_btn(lv_event_get_target(e));
+}
+
+// A white settings row: title and explanation on the left, control(s) added on the right
+static lv_obj_t* uiRow(lv_obj_t* parent, const char* title, const char* sub, lv_obj_t** subOut = nullptr) {
+  lv_obj_t* r = uiBox(parent);
+  lv_obj_set_size(r, lv_pct(100), LV_SIZE_CONTENT);
+  lv_obj_set_style_min_height(r, 80, 0);
+  lv_obj_set_style_bg_color(r, lv_color_hex(GUI_COL_PANEL), 0);
+  lv_obj_set_style_bg_opa(r, LV_OPA_COVER, 0);
+  lv_obj_set_style_radius(r, 10, 0);
+  lv_obj_set_style_pad_all(r, 12, 0);
+  lv_obj_set_style_pad_column(r, 12, 0);
+  lv_obj_set_flex_flow(r, LV_FLEX_FLOW_ROW);
+  lv_obj_set_flex_align(r, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  lv_obj_t* col = uiBox(r);
+  lv_obj_set_height(col, LV_SIZE_CONTENT);
+  lv_obj_set_flex_grow(col, 1);
+  lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_style_pad_row(col, 4, 0);
+  lv_obj_t* t = uiLabel(col, &lv_font_montserrat_24, GUI_COL_TEXT);
+  lv_label_set_text(t, title);
+  lv_obj_t* s = uiLabel(col, &lv_font_montserrat_16, GUI_COL_DIM);
+  lv_obj_set_width(s, lv_pct(100));
+  lv_label_set_long_mode(s, LV_LABEL_LONG_WRAP);
+  lv_label_set_text(s, sub ? sub : "");
+  if (!sub) uiShow(s, false);
+  if (subOut) { *subOut = s; uiShow(s, true); }
+  return r;
+}
+
+// Full-size overlay (everything but the alarm bar) with a title and a Close button
+static lv_obj_t* uiOverlay(const char* title, lv_obj_t** titleOut, lv_event_cb_t onClose) {
+  lv_obj_t* o = uiBox(lv_scr_act());
+  lv_obj_set_pos(o, 0, 0);
+  lv_obj_set_size(o, GUI_W, GUI_OVL_H);
+  lv_obj_set_style_bg_color(o, lv_color_hex(GUI_COL_BG), 0);
+  lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
+  lv_obj_add_flag(o, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_t* hdr = uiBox(o);
+  lv_obj_set_size(hdr, GUI_W, GUI_HEADER_H + 8);
+  lv_obj_set_style_bg_color(hdr, lv_color_hex(GUI_COL_HEADER), 0);
+  lv_obj_set_style_bg_opa(hdr, LV_OPA_COVER, 0);
+  lv_obj_t* t = uiLabel(hdr, &lv_font_montserrat_28, GUI_COL_TEXT);
+  lv_label_set_text(t, title);
+  lv_obj_align(t, LV_ALIGN_LEFT_MID, 14, 0);
+  if (titleOut) *titleOut = t;
+  if (onClose) {
+    lv_obj_t* c = uiButton(hdr, LV_SYMBOL_CLOSE " Close", 160, 48, onClose);
+    lv_obj_align(c, LV_ALIGN_RIGHT_MID, -8, 0);
+  }
+  return o;
+}
+
 static void uiAge(char* out, size_t n, uint32_t ageMs) {
   uint32_t s = ageMs / 1000;
   if (s < 120)        snprintf(out, n, "%lu s ago", (unsigned long)s);
   else if (s < 7200)  snprintf(out, n, "%lu min ago", (unsigned long)(s / 60));
   else                snprintf(out, n, "%lu h ago", (unsigned long)(s / 3600));
+}
+
+static void uiSpan(char* out, size_t n, uint32_t ms) {
+  uint32_t s = ms / 1000;
+  if (s < 120)        snprintf(out, n, "%lu s", (unsigned long)s);
+  else if (s < 7200)  snprintf(out, n, "%lu min", (unsigned long)(s / 60));
+  else                snprintf(out, n, "%lu h %lu min", (unsigned long)(s / 3600), (unsigned long)(s / 60 % 60));
+}
+
+// Time since start-up as h:mm:ss (there is no clock on this board)
+static void uiClock(char* out, size_t n, uint32_t ms) {
+  uint32_t s = ms / 1000;
+  snprintf(out, n, "%lu:%02lu:%02lu", (unsigned long)(s / 3600), (unsigned long)(s / 60 % 60), (unsigned long)(s % 60));
 }
 
 // Alarms still to be acknowledged, leaving out ones just tapped
@@ -288,54 +568,172 @@ static uint8_t uiNewestBit(const GuiTyre& t, uint8_t mask) {
 
 static uint8_t uiBitIndex(uint8_t bit) { return (uint8_t)__builtin_ctz(bit); }
 
+// Remember alarms just acknowledged by a tap, so they leave the screen straight away
+static void uiMarkPending(const char* key, uint8_t mask) {
+  int slot = -1;
+  for (uint8_t k = 0; k < WS_GUI_MAX_TYRES; k++) if (uiPendMask[k] && strcmp(uiPendKey[k], key) == 0) slot = k;
+  for (uint8_t k = 0; k < WS_GUI_MAX_TYRES && slot < 0; k++) if (!uiPendMask[k]) slot = k;
+  if (slot < 0) return;
+  strlcpy(uiPendKey[slot], key, WS_GUI_KEY_LEN);
+  uiPendMask[slot] |= mask;
+  uiPendAt[slot] = millis();
+}
+
+static const char* uiVehicleName(uint8_t g, bool upper) {
+  if (g == 1) {
+    if (guiView.vehType == VT_BIKE) return upper ? "BIKE" : "Bike";
+    return upper ? "CAR" : "Car";
+  }
+  if (g == 2) return upper ? "TRAILER" : "Trailer";
+  return upper ? "NOT PLACED YET" : "Not placed";
+}
+
+// Layout signature over what decides tile layout and names
+static uint32_t uiCalcSig() {
+  uint32_t h = 2166136261u;   // FNV-1a
+  auto mix = [&h](uint8_t b) { h = (h ^ b) * 16777619u; };
+  mix(guiView.count);
+  mix(guiView.vehType);
+  for (uint8_t i = 0; i < guiView.count; i++) {
+    const GuiTyre& t = guiView.t[i];
+    mix(t.vehicle);
+    mix(t.pos);
+    for (const char* c = t.key; *c; c++) mix((uint8_t)*c);
+    for (const char* c = t.label; *c; c++) mix((uint8_t)*c);
+  }
+  return h;
+}
+
 // ------------------------------------------------------------------
-// Close-up window
+// Toast (short message above the alarm bar) and confirmation box
+// ------------------------------------------------------------------
+static void uiToastShow(const char* text) {
+  uiSetText(uiToast, text);
+  uiShow(uiToast, true);
+  lv_obj_move_foreground(uiToast);
+  uiToastUntil = millis() + GUI_TOAST_MS;
+}
+
+static lv_obj_t* cfOverlay = nullptr;
+static lv_obj_t* cfText;
+static lv_obj_t* cfYes;
+static char      cfCmd[WS_GUI_CMD_LEN];
+static void (*cfAfter)() = nullptr;
+
+static void cfClose(lv_event_t* e) { (void)e; uiShow(cfOverlay, false); }
+static void cfYesClicked(lv_event_t* e) {
+  (void)e;
+  uiShow(cfOverlay, false);
+  if (cfCmd[0]) guiSendCommand(cfCmd);
+  if (cfAfter) cfAfter();
+}
+
+// Asks before a command that can't be undone
+static void uiConfirm(const char* text, const char* yesText, const char* cmd, void (*after)() = nullptr) {
+  if (!cfOverlay) {
+    cfOverlay = uiBox(lv_layer_top());
+    lv_obj_set_size(cfOverlay, GUI_W, GUI_H);
+    lv_obj_set_style_bg_color(cfOverlay, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(cfOverlay, LV_OPA_50, 0);
+    lv_obj_add_flag(cfOverlay, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_t* p = uiBox(cfOverlay);
+    lv_obj_set_size(p, 640, 300);
+    lv_obj_center(p);
+    lv_obj_set_style_bg_color(p, lv_color_hex(GUI_COL_PANEL), 0);
+    lv_obj_set_style_bg_opa(p, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(p, 14, 0);
+    lv_obj_set_style_pad_all(p, 24, 0);
+    cfText = uiLabel(p, &lv_font_montserrat_24, GUI_COL_TEXT);
+    lv_obj_set_width(cfText, 592);
+    lv_label_set_long_mode(cfText, LV_LABEL_LONG_WRAP);
+    lv_obj_align(cfText, LV_ALIGN_TOP_LEFT, 0, 0);
+    lv_obj_t* no = uiButton(p, "Cancel", 200, 60, cfClose);
+    lv_obj_align(no, LV_ALIGN_BOTTOM_LEFT, 0, 0);
+    cfYes = uiButton(p, "", 260, 60, cfYesClicked);
+    lv_obj_set_style_bg_color(cfYes, lv_color_hex(GUI_COL_ALARM), 0);
+    lv_obj_align(cfYes, LV_ALIGN_BOTTOM_RIGHT, 0, 0);
+  }
+  lv_label_set_text(cfText, text);
+  uiButtonText(cfYes, yesText);
+  strlcpy(cfCmd, cmd ? cmd : "", sizeof(cfCmd));
+  cfAfter = after;
+  uiShow(cfOverlay, true);
+  lv_obj_move_foreground(cfOverlay);
+}
+
+// ------------------------------------------------------------------
+// Close-up window (opens by itself on a new alarm)
 // ------------------------------------------------------------------
 static void uiPopClose(lv_event_t* e) {
   (void)e;
-  if (popOverlay) lv_obj_add_flag(popOverlay, LV_OBJ_FLAG_HIDDEN);
+  if (popOverlay) uiShow(popOverlay, false);
   popKey[0] = 0;
+  popAlarmed = false;
+}
+
+static void uiPopAck(lv_event_t* e) {
+  (void)e;
+  int i = uiFindTyre(popKey);
+  if (i < 0) return;
+  const GuiTyre& t = guiView.t[i];
+  uint8_t open = uiOpenAlarms(t);
+  if (!open) return;
+  guiSendf("ack %u", (unsigned)t.idx);
+  uiMarkPending(t.key, open);
 }
 
 static void uiPopCreate() {
   // The overlay stops taps reaching the tyres but leaves the alarm bar usable
   popOverlay = uiBox(lv_scr_act());
   lv_obj_set_pos(popOverlay, 0, 0);
-  lv_obj_set_size(popOverlay, GUI_W, GUI_H - GUI_BAR_H);
+  lv_obj_set_size(popOverlay, GUI_W, GUI_OVL_H);
   lv_obj_set_style_bg_color(popOverlay, lv_color_hex(0x000000), 0);
   lv_obj_set_style_bg_opa(popOverlay, LV_OPA_40, 0);
   lv_obj_add_flag(popOverlay, LV_OBJ_FLAG_CLICKABLE);
 
   popPanel = uiBox(popOverlay);
-  lv_obj_set_size(popPanel, 800, 500);
+  lv_obj_set_size(popPanel, 920, 520);
   lv_obj_align(popPanel, LV_ALIGN_CENTER, 0, 0);
-  lv_obj_set_style_bg_color(popPanel, lv_color_hex(0xFFFFFF), 0);
+  lv_obj_set_style_bg_color(popPanel, lv_color_hex(GUI_COL_PANEL), 0);
   lv_obj_set_style_bg_opa(popPanel, LV_OPA_COVER, 0);
   lv_obj_set_style_radius(popPanel, 12, 0);
   lv_obj_set_style_border_width(popPanel, 4, 0);
   lv_obj_set_style_pad_all(popPanel, 20, 0);
 
-  popTitle = uiLabel(popPanel, &lv_font_montserrat_28, GUI_COL_TEXT);
-  lv_obj_set_width(popTitle, 580);
-  lv_label_set_long_mode(popTitle, LV_LABEL_LONG_DOT);
-  lv_obj_align(popTitle, LV_ALIGN_TOP_LEFT, 0, 6);
+  // Large header with the newest alarm
+  popBanner = uiBox(popPanel);
+  lv_obj_set_size(popBanner, 872, 116);
+  lv_obj_set_pos(popBanner, 0, 0);
+  lv_obj_set_style_bg_color(popBanner, lv_color_hex(GUI_COL_ALARM), 0);
+  lv_obj_set_style_bg_opa(popBanner, LV_OPA_COVER, 0);
+  lv_obj_set_style_radius(popBanner, 8, 0);
+  popBannerName = uiLabel(popBanner, &lv_font_montserrat_48, 0xFFFFFF);
+  lv_obj_set_width(popBannerName, 840);
+  lv_label_set_long_mode(popBannerName, LV_LABEL_LONG_DOT);
+  lv_obj_align(popBannerName, LV_ALIGN_TOP_LEFT, 16, 8);
+  popBannerText = uiLabel(popBanner, &lv_font_montserrat_24, 0xFFFFFF);
+  lv_obj_set_width(popBannerText, 840);
+  lv_label_set_long_mode(popBannerText, LV_LABEL_LONG_DOT);
+  lv_obj_align(popBannerText, LV_ALIGN_TOP_LEFT, 16, 74);
 
-  lv_obj_t* closeBtn = uiButton(popPanel, "Close", 150, 56, uiPopClose);
-  lv_obj_align(closeBtn, LV_ALIGN_TOP_RIGHT, 0, 0);
+  popTitle = uiLabel(popPanel, &lv_font_montserrat_28, GUI_COL_TEXT);
+  lv_obj_set_width(popTitle, 872);
+  lv_label_set_long_mode(popTitle, LV_LABEL_LONG_DOT);
 
   popPsi = uiLabel(popPanel, &lv_font_montserrat_48, GUI_COL_TEXT);
-  lv_obj_align(popPsi, LV_ALIGN_TOP_LEFT, 0, 70);
   popUnit = uiLabel(popPanel, &lv_font_montserrat_28, GUI_COL_TEXT);
-  lv_obj_align_to(popUnit, popPsi, LV_ALIGN_OUT_RIGHT_BOTTOM, 16, -6);
-
   popInfo = uiLabel(popPanel, &lv_font_montserrat_20, GUI_COL_TEXT);
-  lv_obj_set_width(popInfo, 756);
-  lv_obj_align(popInfo, LV_ALIGN_TOP_LEFT, 0, 140);
+  lv_obj_set_width(popInfo, 872);
 
   popAlarms = uiLabel(popPanel, &lv_font_montserrat_20, GUI_COL_ALARM);
-  lv_obj_set_width(popAlarms, 756);
+  lv_obj_set_width(popAlarms, 480);
   lv_label_set_long_mode(popAlarms, LV_LABEL_LONG_WRAP);
-  lv_obj_align(popAlarms, LV_ALIGN_TOP_LEFT, 0, 300);
+
+  lv_obj_t* closeBtn = uiButton(popPanel, "Close", 150, 60, uiPopClose);
+  lv_obj_align(closeBtn, LV_ALIGN_BOTTOM_RIGHT, 0, 0);
+  popAckBtn = uiButton(popPanel, "Acknowledge", 220, 60, uiPopAck);
+  lv_obj_set_style_bg_color(popAckBtn, lv_color_hex(GUI_COL_ALARM), 0);
+  lv_obj_align(popAckBtn, LV_ALIGN_BOTTOM_RIGHT, -166, 0);
 }
 
 static void uiPopUpdate(uint32_t now) {
@@ -343,9 +741,35 @@ static void uiPopUpdate(uint32_t now) {
   int i = uiFindTyre(popKey);
   if (i < 0) { uiPopClose(nullptr); return; }
   const GuiTyre& t = guiView.t[i];
+  // An alarm pop-up closes by itself once the tyre is back in range
+  if (popAlarmed && !t.alarms) { uiPopClose(nullptr); return; }
+  if (t.alarms) popAlarmed = true;
+
   int st = uiTyreState(t, now);
   uint32_t col = uiStateColor(st);
   char buf[512];
+
+  // Banner: the newest alarm, large
+  int y0 = 0;
+  if (t.alarms) {
+    uint8_t bit = uiNewestBit(t, t.alarms);
+    uint8_t b = uiBitIndex(bit);
+    char since[24];
+    uiAge(since, sizeof(since), now - t.alarmAt[b]);
+    uiSetText(popBannerName, GUI_ALARM_NAME[b]);
+    snprintf(buf, sizeof(buf), "%s - %s, %s%s", t.title, t.alarmText[b], since,
+             (t.acked & bit) ? " (acknowledged)" : "");
+    uiSetText(popBannerText, buf);
+    uiShow(popBanner, true);
+    y0 = 128;
+  } else {
+    uiShow(popBanner, false);
+  }
+  lv_obj_set_pos(popTitle, 0, y0);
+  lv_obj_set_pos(popPsi, 0, y0 + 40);
+  lv_obj_set_pos(popInfo, 0, y0 + 104);
+  lv_obj_set_pos(popAlarms, 0, y0 + 236);
+  uiShow(popAckBtn, uiOpenAlarms(t) != 0);
 
   lv_obj_set_style_border_color(popPanel, lv_color_hex(col), 0);
   lv_obj_set_style_text_color(popTitle, lv_color_hex(col), 0);
@@ -373,9 +797,9 @@ static void uiPopUpdate(uint32_t now) {
   else                      strlcpy(batt, "-", sizeof(batt));
   size_t n = 0;
   buf[0] = 0;
-  if (t.decoded) uiCat(buf, sizeof(buf), n, "Temperature:  %d C\n", t.tempC);
-  else           uiCat(buf, sizeof(buf), n, "Temperature:  -\n");
-  uiCat(buf, sizeof(buf), n, "Battery:  %s\n", batt);
+  if (t.decoded) uiCat(buf, sizeof(buf), n, "Temperature:  %d C      ", t.tempC);
+  else           uiCat(buf, sizeof(buf), n, "Temperature:  -      ");
+  uiCat(buf, sizeof(buf), n, "Battery:  %s      ", batt);
   if (t.seen) uiCat(buf, sizeof(buf), n, "Signal:  %d dBm\n", t.rssi);
   else        uiCat(buf, sizeof(buf), n, "Signal:  -\n");
   uiCat(buf, sizeof(buf), n, "Last heard:  %s%s  (%s)\n", age,
@@ -383,7 +807,7 @@ static void uiPopUpdate(uint32_t now) {
   uiCat(buf, sizeof(buf), n, "Sensor:  %s  %s", t.family, t.key);
   uiSetText(popInfo, buf);
 
-  // Full alarm text, newest first ("(since 2 min ago)" reads oddly, so "raised 2 min ago")
+  // Every active alarm, newest first
   n = 0;
   buf[0] = 0;
   uint8_t left = t.alarms;
@@ -403,27 +827,15 @@ static void uiPopUpdate(uint32_t now) {
 static void uiPopOpen(const char* key) {
   if (!popOverlay) uiPopCreate();
   strlcpy(popKey, key, sizeof(popKey));
-  lv_obj_clear_flag(popOverlay, LV_OBJ_FLAG_HIDDEN);
+  popAlarmed = false;
+  uiShow(popOverlay, true);
   lv_obj_move_foreground(popOverlay);
   uiPopUpdate(millis());
 }
 
 // ------------------------------------------------------------------
-// Layout: columns, pages, tiles
+// Main screen layout: columns, pages, tiles
 // ------------------------------------------------------------------
-static uint32_t uiCalcSig() {
-  uint32_t h = 2166136261u;   // FNV-1a over what decides the layout
-  auto mix = [&h](uint8_t b) { h = (h ^ b) * 16777619u; };
-  mix(guiView.count);
-  for (uint8_t i = 0; i < guiView.count; i++) {
-    const GuiTyre& t = guiView.t[i];
-    mix(t.vehicle);
-    mix(t.pos);
-    for (const char* c = t.key; *c; c++) mix((uint8_t)*c);
-  }
-  return h;
-}
-
 static void uiAddCol(uint8_t group, int8_t top, int8_t bottom, int8_t mid) {
   if (uiColCount >= WS_GUI_MAX_TYRES) return;
   uiCols[uiColCount++] = { group, top, bottom, mid };
@@ -436,14 +848,16 @@ static void uiBuildColumns() {
   for (uint8_t g : GROUPS) {
     if (g != 0) {
       for (uint8_t axle = 1; axle <= 4; axle++) {      // axle columns, front first
-        int8_t top = -1, bottom = -1;
+        int8_t top = -1, bottom = -1, mid = -1;
         for (uint8_t i = 0; i < guiView.count; i++) {
           const GuiTyre& t = guiView.t[i];
           if (placed[i] || t.vehicle != g || guiPosAxle(t.pos) != axle) continue;
+          if (guiPosCenter(t.pos)) { if (mid < 0) { mid = i; placed[i] = true; } continue; }
           if (guiPosRight(t.pos) && top < 0)    { top = i;    placed[i] = true; }
           if (!guiPosRight(t.pos) && bottom < 0 && !placed[i]) { bottom = i; placed[i] = true; }
         }
         if (top >= 0 || bottom >= 0) uiAddCol(g, top, bottom, -1);
+        if (mid >= 0) uiAddCol(g, -1, -1, mid);          // single-track (bike) wheel
       }
       int8_t sp[2] = { -1, -1 };                         // spares after the axles
       uint8_t ns = 0;
@@ -532,27 +946,23 @@ static void uiPageButton(lv_event_t* e) {
   uiNeedRebuild = true;
 }
 
-static const char* uiGroupName(uint8_t g) {
-  return g == 1 ? "CAR" : (g == 2 ? "CARAVAN" : "NOT PLACED YET");
-}
-
 static void uiRebuild() {
   uiNeedRebuild = false;
   lv_obj_clean(uiArea);
   uiTileCount = 0;
 
   if (guiView.count == 0) {
-    lv_obj_clear_flag(uiEmpty, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_add_flag(uiPrev, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_add_flag(uiNext, LV_OBJ_FLAG_HIDDEN);
+    uiShow(uiEmpty, true);
+    uiShow(uiPrev, false);
+    uiShow(uiNext, false);
     uiSetText(uiPageLabel, "");
     return;
   }
-  lv_obj_add_flag(uiEmpty, LV_OBJ_FLAG_HIDDEN);
+  uiShow(uiEmpty, false);
 
   bool paged = uiPageCount > 1;
-  if (paged) { lv_obj_clear_flag(uiPrev, LV_OBJ_FLAG_HIDDEN); lv_obj_clear_flag(uiNext, LV_OBJ_FLAG_HIDDEN); }
-  else       { lv_obj_add_flag(uiPrev, LV_OBJ_FLAG_HIDDEN);   lv_obj_add_flag(uiNext, LV_OBJ_FLAG_HIDDEN); }
+  uiShow(uiPrev, paged);
+  uiShow(uiNext, paged);
   char buf[24];
   if (paged) snprintf(buf, sizeof(buf), "Page %u of %u", (unsigned)(uiPage + 1), (unsigned)uiPageCount);
   else       buf[0] = 0;
@@ -584,7 +994,7 @@ static void uiRebuild() {
     bool lastOfGroup = (k == pg.count - 1 || uiCols[pg.first + k + 1].group != col.group);
     if (lastOfGroup) {                                    // vehicle name over its columns
       lv_obj_t* gl = uiLabel(uiArea, &lv_font_montserrat_20, GUI_COL_TEXT);
-      lv_label_set_text(gl, uiGroupName(col.group));
+      lv_label_set_text(gl, uiVehicleName(col.group, true));
       lv_obj_set_width(gl, x + tileW - groupX);
       lv_obj_set_style_text_align(gl, LV_TEXT_ALIGN_CENTER, 0);
       lv_obj_set_pos(gl, groupX, 2);
@@ -649,22 +1059,13 @@ static void uiBarClicked(lv_event_t* e) {
   (void)e;
   if (uiBarTyre < 0 || uiBarTyre >= guiView.count || !uiBarBit) return;
   const GuiTyre& t = guiView.t[uiBarTyre];
-  char c[48];
-  snprintf(c, sizeof(c), "ack %u %s", (unsigned)t.idx, GUI_ALARM_WORD[uiBitIndex(uiBarBit)]);
-  guiSendCommand(c);
-  // Hide it straight away; loop() confirms within a scan window or two
-  int slot = -1;
-  for (uint8_t k = 0; k < WS_GUI_MAX_TYRES; k++) if (uiPendMask[k] && strcmp(uiPendKey[k], t.key) == 0) slot = k;
-  for (uint8_t k = 0; k < WS_GUI_MAX_TYRES && slot < 0; k++) if (!uiPendMask[k]) slot = k;
-  if (slot >= 0) {
-    strlcpy(uiPendKey[slot], t.key, WS_GUI_KEY_LEN);
-    uiPendMask[slot] |= uiBarBit;
-    uiPendAt[slot] = millis();
-  }
+  guiSendf("ack %u %s", (unsigned)t.idx, GUI_ALARM_WORD[uiBitIndex(uiBarBit)]);
+  uiMarkPending(t.key, uiBarBit);    // hide it straight away; loop() confirms within a scan window or two
 }
 
+// Shows the newest alarm not yet acknowledged; alarms that cleared are gone from the snapshot,
+// so a fixed fault leaves the bar by itself
 static void uiBarUpdate(uint32_t now) {
-  // Newest alarm not yet acknowledged
   int best = -1;
   uint8_t bestBit = 0;
   uint32_t bestAt = 0;
@@ -706,15 +1107,48 @@ static void uiBarUpdate(uint32_t now) {
   (void)now;
 }
 
+// Menus, scan, wheel picture and setup wizard
+#include "wheelstat_gui_menu.h"
+
+// ------------------------------------------------------------------
+// Header status: flashes while an RF unit / repeater fault is not acknowledged
+// ------------------------------------------------------------------
+static void uiStatusClicked(lv_event_t* e) {
+  (void)e;
+  uint32_t now = millis();
+  if (guiView.statusFlash && !uiHeld(uiStatusAckUntil, now)) {
+    guiSendCommand("ack status");
+    uiStatusAckUntil = now + GUI_ACK_WAIT_MS;
+    return;
+  }
+  // Otherwise it is a shortcut to the settings it is about
+  if (strstr(guiView.status, "RF unit"))       mnOpen(MN_TAB_RFUNIT);
+  else if (strstr(guiView.status, "Repeater")) mnOpen(MN_TAB_RPT);
+  else                                         mnOpen(MN_TAB_DISPLAY);
+}
+
+static void uiStatusUpdate(uint32_t now) {
+  uiSetText(uiStatus, guiView.status);
+  bool flash = guiView.statusFlash && !uiHeld(uiStatusAckUntil, now);
+  bool on = flash && ((now / 500) & 1);
+  uint32_t bg = on ? GUI_COL_ALARM : (flash ? 0xFFC0C0 : GUI_COL_HEADER);
+  uint32_t fg = on ? 0xFFFFFF : (guiView.statusError ? GUI_COL_ALARM : (guiView.statusWarn ? GUI_COL_STALE : GUI_COL_TEXT));
+  lv_obj_set_style_bg_color(uiStatusBox, lv_color_hex(bg), 0);
+  lv_obj_set_style_text_color(uiStatus, lv_color_hex(fg), 0);
+}
+
+static void uiMenuClicked(lv_event_t* e) { (void)e; mnOpen(-1); }
+
 // ------------------------------------------------------------------
 // Periodic update (LVGL task)
 // ------------------------------------------------------------------
 static void uiTick(lv_timer_t* tm) {
   (void)tm;
   uint32_t now = millis();
-  bool fresh = false;
+  bool fresh = false, freshLog = false;
   if (xSemaphoreTake(guiSnapMux, 0) == pdTRUE) {
     if (guiShared.seq != guiView.seq) { memcpy(&guiView, &guiShared, sizeof(GuiSnapshot)); fresh = true; }
+    if (guiLogShared.seq != guiLogView.seq) { memcpy(&guiLogView, &guiLogShared, sizeof(GuiLog)); freshLog = true; }
     xSemaphoreGive(guiSnapMux);
   }
 
@@ -729,6 +1163,7 @@ static void uiTick(lv_timer_t* tm) {
       if (i >= 0) uiPendMask[k] &= (uint8_t)~(guiView.t[i].acked | (uint8_t)~guiView.t[i].alarms);
       if (i < 0 || now - uiPendAt[k] > GUI_ACK_WAIT_MS) uiPendMask[k] = 0;
     }
+    if (!guiView.statusFlash) uiStatusAckUntil = now;   // confirmed: no need to wait any longer
 
     // A new alarm opens the close-up of that tyre (the newest one if several) and shows its page
     int popTyre = -1;
@@ -759,15 +1194,23 @@ static void uiTick(lv_timer_t* tm) {
     if (uiNeedRebuild) uiRebuild();
     if (popTyre >= 0) uiPopOpen(guiView.t[popTyre].key);
 
-    uiSetText(uiStatus, guiView.status);
-    lv_obj_set_style_text_color(uiStatus, lv_color_hex(guiView.statusWarn ? GUI_COL_STALE : GUI_COL_TEXT), 0);
+    // A message from the last command
+    if (guiView.noteSeq != uiNoteSeq) {
+      bool first = uiNoteSeq == 0 && guiView.seq <= 2;
+      uiNoteSeq = guiView.noteSeq;
+      if (!first && guiView.note[0]) uiToastShow(guiView.note);
+    }
+    wzCheckOpen();
   } else if (uiNeedRebuild) {
     uiRebuild();
   }
 
+  if (guiView.seq) uiStatusUpdate(now);
+  if (uiToastUntil && !uiHeld(uiToastUntil, now)) { uiShow(uiToast, false); uiToastUntil = 0; }
   for (uint8_t k = 0; k < uiTileCount; k++) uiTileUpdate(uiTiles[k], now);
   uiBarUpdate(now);
   uiPopUpdate(now);
+  mnUpdate(now, fresh, freshLog);
 }
 
 // ------------------------------------------------------------------
@@ -779,6 +1222,8 @@ bool guiBegin() {
   guiSnapMux = xSemaphoreCreateMutex();
   memset(&guiShared, 0, sizeof(guiShared));
   memset(&guiView, 0, sizeof(guiView));
+  memset(&guiLogShared, 0, sizeof(guiLogShared));
+  memset(&guiLogView, 0, sizeof(guiLogView));
 
   guiBoard = new esp_panel::board::Board();
   if (!guiBoard->init())  { Serial.println("Display: board init failed - running without the touchscreen"); return false; }
@@ -794,7 +1239,7 @@ bool guiBegin() {
   lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
   lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
 
-  // Header: name, page buttons (only when paged), status
+  // Header: name, menu button, page buttons (only when paged), status
   lv_obj_t* hdr = uiBox(scr);
   lv_obj_set_size(hdr, GUI_W, GUI_HEADER_H);
   lv_obj_set_pos(hdr, 0, 0);
@@ -803,20 +1248,31 @@ bool guiBegin() {
   uiTitle = uiLabel(hdr, &lv_font_montserrat_28, GUI_COL_TEXT);
   lv_label_set_text(uiTitle, "WheelStat");
   lv_obj_align(uiTitle, LV_ALIGN_LEFT_MID, 14, 0);
-  uiPrev = uiButton(hdr, LV_SYMBOL_LEFT, 70, 42, uiPageButton);
-  lv_obj_align(uiPrev, LV_ALIGN_CENTER, -150, 0);
-  uiNext = uiButton(hdr, LV_SYMBOL_RIGHT, 70, 42, uiPageButton);
-  lv_obj_align(uiNext, LV_ALIGN_CENTER, 150, 0);
+  uiMenuBtn = uiButton(hdr, LV_SYMBOL_SETTINGS " Menu", 150, 44, uiMenuClicked);
+  lv_obj_align(uiMenuBtn, LV_ALIGN_LEFT_MID, 190, 0);
+  uiPrev = uiButton(hdr, LV_SYMBOL_LEFT, 64, 42, uiPageButton);
+  lv_obj_align(uiPrev, LV_ALIGN_CENTER, -130, 0);
+  uiNext = uiButton(hdr, LV_SYMBOL_RIGHT, 64, 42, uiPageButton);
+  lv_obj_align(uiNext, LV_ALIGN_CENTER, 130, 0);
   uiPageLabel = uiLabel(hdr, &lv_font_montserrat_24, GUI_COL_TEXT);
-  lv_obj_align(uiPageLabel, LV_ALIGN_CENTER, 0, 0);
-  lv_obj_set_width(uiPageLabel, 200);
+  lv_obj_set_width(uiPageLabel, 180);
   lv_obj_set_style_text_align(uiPageLabel, LV_TEXT_ALIGN_CENTER, 0);
-  uiStatus = uiLabel(hdr, &lv_font_montserrat_20, GUI_COL_TEXT);
-  lv_obj_set_width(uiStatus, 300);
+  lv_obj_align(uiPageLabel, LV_ALIGN_CENTER, 0, 0);
+  uiShow(uiPrev, false);
+  uiShow(uiNext, false);
+  uiStatusBox = uiBox(hdr);
+  lv_obj_set_size(uiStatusBox, 330, 44);
+  lv_obj_align(uiStatusBox, LV_ALIGN_RIGHT_MID, -8, 0);
+  lv_obj_set_style_bg_opa(uiStatusBox, LV_OPA_COVER, 0);
+  lv_obj_set_style_bg_color(uiStatusBox, lv_color_hex(GUI_COL_HEADER), 0);
+  lv_obj_set_style_radius(uiStatusBox, 8, 0);
+  lv_obj_add_flag(uiStatusBox, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_add_event_cb(uiStatusBox, uiStatusClicked, LV_EVENT_CLICKED, nullptr);
+  uiStatus = uiLabel(uiStatusBox, &lv_font_montserrat_20, GUI_COL_TEXT);
+  lv_obj_set_width(uiStatus, 314);
+  lv_label_set_long_mode(uiStatus, LV_LABEL_LONG_DOT);
   lv_obj_set_style_text_align(uiStatus, LV_TEXT_ALIGN_RIGHT, 0);
-  lv_obj_align(uiStatus, LV_ALIGN_RIGHT_MID, -14, 0);
-  lv_obj_add_flag(uiPrev, LV_OBJ_FLAG_HIDDEN);
-  lv_obj_add_flag(uiNext, LV_OBJ_FLAG_HIDDEN);
+  lv_obj_align(uiStatus, LV_ALIGN_RIGHT_MID, -8, 0);
 
   // Tyre area
   uiArea = uiBox(scr);
@@ -824,7 +1280,8 @@ bool guiBegin() {
   lv_obj_set_size(uiArea, GUI_W - 2 * GUI_MARGIN, GUI_H - GUI_HEADER_H - GUI_BAR_H - 2 * GUI_MARGIN);
   uiEmpty = uiLabel(scr, &lv_font_montserrat_24, GUI_COL_TEXT);
   lv_obj_set_style_text_align(uiEmpty, LV_TEXT_ALIGN_CENTER, 0);
-  lv_label_set_text(uiEmpty, "No tyres set up yet.\n\nOver serial:  scan,  add <idx>,\nassign <idx> car|trailer,  pos <idx> 1R");
+  lv_label_set_text(uiEmpty, "No tyres set up yet.\n\nTap  " LV_SYMBOL_SETTINGS " Menu  >  RF unit  >  Scan for sensors,\n"
+                             "then tap a sensor in the list and the wheel it is on.");
   lv_obj_align(uiEmpty, LV_ALIGN_CENTER, 0, -10);
 
   // Alarm bar along the bottom: tap to acknowledge the alarm shown
@@ -844,6 +1301,17 @@ bool guiBegin() {
   lv_obj_align(uiBarLabel, LV_ALIGN_LEFT_MID, 16, 2);
   lv_label_set_text(uiBarLabel, "Starting...");
 
+  // Toast: messages from commands, just above the alarm bar, on top of everything
+  uiToast = uiLabel(lv_layer_top(), &lv_font_montserrat_24, 0xFFFFFF);
+  lv_obj_set_style_bg_color(uiToast, lv_color_hex(0x303030), 0);
+  lv_obj_set_style_bg_opa(uiToast, LV_OPA_90, 0);
+  lv_obj_set_style_radius(uiToast, 10, 0);
+  lv_obj_set_style_pad_all(uiToast, 14, 0);
+  lv_obj_set_style_max_width(uiToast, GUI_W - 80, 0);
+  lv_label_set_long_mode(uiToast, LV_LABEL_LONG_WRAP);
+  lv_obj_align(uiToast, LV_ALIGN_BOTTOM_MID, 0, -(GUI_BAR_H + 12));
+  uiShow(uiToast, false);
+
   lv_timer_create(uiTick, GUI_TICK_MS, nullptr);
   lvgl_port_unlock();
 
@@ -856,6 +1324,7 @@ bool guiBegin() {
 
 inline bool guiBegin() { return false; }
 inline void guiSubmit(const GuiSnapshot&) {}
+inline bool guiSubmitLog(const GuiLog&) { return true; }
 inline bool guiTakeCommand(char*, size_t) { return false; }
 
 #endif  // WS_ENABLE_GUI
