@@ -266,6 +266,9 @@ struct RfUnitInfo {
   uint32_t noReply      = 0;        // polls without a good answer in time
   uint32_t dupFrames    = 0;        // repeats of a frame we already had (our ack was lost)
   uint32_t badFrames    = 0;        // CRC errors
+  uint32_t rxBytes      = 0;        // raw bytes received on the link UART (wiring check)
+  uint32_t echoes       = 0;        // our own polls heard back (the transceiver's receiver is always on)
+  bool     swapped      = false;    // "rfunit swap": RX and TX pins exchanged (test only, not saved)
   uint32_t uptimeS      = 0;
   uint32_t forwarded    = 0;
   uint8_t  sensorsSeen  = 0;
@@ -928,7 +931,8 @@ void linkTask(void*) {
     }
     portEXIT_CRITICAL(&mux);
     memcpy(pollBuf, &poll, sizeof(poll));
-    while (WS_LINK_SERIAL.available()) WS_LINK_SERIAL.read();   // leftovers belong to an earlier poll
+    uint32_t bytes = 0, echoes = 0;
+    while (WS_LINK_SERIAL.available()) { WS_LINK_SERIAL.read(); bytes++; }   // leftovers belong to an earlier poll
     parser.reset();
     size_t fl = wsLinkBuild(frame, WS_LINK_POLL, pollBuf, (uint8_t)plen);
     wsLinkSend(frame, fl);
@@ -937,8 +941,10 @@ void linkTask(void*) {
     uint32_t t0 = millis();
     while (!got && millis() - t0 < WS_LINK_REPLY_MS) {
       while (WS_LINK_SERIAL.available()) {
+        bytes++;
         if (!parser.feed((uint8_t)WS_LINK_SERIAL.read())) continue;
-        if (parser.type != WS_LINK_DATA || parser.len < 1) continue;   // e.g. our own poll echoed back
+        if (parser.type == WS_LINK_POLL) { echoes++; continue; }       // our own poll echoed back
+        if (parser.type != WS_LINK_DATA || parser.len < 1) continue;
         got = true;
         break;
       }
@@ -949,6 +955,8 @@ void linkTask(void*) {
     bool dup = got && seq != 0 && seq == lastSeq;
     portENTER_CRITICAL(&mux);
     rfu.polls++;
+    rfu.rxBytes += bytes;
+    rfu.echoes += echoes;
     rfu.badFrames = parser.crcErrors;
     if (got) { rfu.replies++; rfu.lastReplyMs = millis(); }
     else     rfu.noReply++;
@@ -983,7 +991,27 @@ void printRfUnit() {
   Serial.printf("Link          : %lu polls, %lu answered, %lu unanswered, %lu repeats, %lu bad frames\n",
                 (unsigned long)r.polls, (unsigned long)r.replies, (unsigned long)r.noReply,
                 (unsigned long)r.dupFrames, (unsigned long)r.badFrames);
-  wsLinkPrintPins(Serial);
+  Serial.printf("Received      : %lu bytes, %lu of our own polls heard back\n",
+                (unsigned long)r.rxBytes, (unsigned long)r.echoes);
+  if (r.swapped) Serial.printf("RS485 pins    : SWAPPED for testing: RX %d  TX %d (not saved; 'rfunit swap' again to undo)\n",
+                               WS_LINK_TX, WS_LINK_RX);
+  else wsLinkPrintPins(Serial);
+  if (!conn) {
+    // Where the signal stops. This board's transceiver keeps its receiver on, so it should
+    // hear its own polls; if it does, the polls are on the bus.
+    if (r.rxBytes == 0)
+      Serial.println("Diagnosis     : nothing received, not even our own polls. Check the RS485 pins here (try 'rfunit swap'),\n"
+                     "                and that nothing else uses the RS485 terminals.");
+    else if (r.echoes == 0)
+      Serial.println("Diagnosis     : bytes arrive but no valid frames, not even our own polls: noise or wrong polarity.\n"
+                     "                Turn termination off (SW2 here, 120R on the MAX3485 module) and check A-A, B-B.");
+    else if (r.badFrames)
+      Serial.println("Diagnosis     : our polls are on the bus; the RF unit's answers arrive damaged. Remove the 120R on the\n"
+                     "                MAX3485 module / SW2 here, check A-A, B-B, GND.");
+    else
+      Serial.println("Diagnosis     : our polls are on the bus but the RF unit does not answer. Check the RF unit's own USB\n"
+                     "                serial: it reports what it receives every 5 s. Check RO->RX, DI<-TX, DE+/RE->DE pin, 3.3 V.");
+  }
   if (r.lastHbMs) {
     Serial.printf("RF unit up    : %lu s, forwarded %lu packets\n", (unsigned long)r.uptimeS, (unsigned long)r.forwarded);
     Serial.printf("RF unit radio : %s  (BLE %s, 433 %s), 433 profile %u\n", wsRadioModeName(r.radioMode),
@@ -1846,7 +1874,7 @@ void printHelp() {
                    "          pos <idx> 1L..4R|spare|none |\n"
                    "          remove <idx> | sensors | monitor on|off | filter on|off |\n"
                    "          radio [ble|433|both] | radio profile <idx> |\n"
-                   "          repeater [auto|on|off|scan|add <idx>|unpair|mac <mac>] | rfunit |\n"
+                   "          repeater [auto|on|off|scan|add <idx>|unpair|mac <mac>] | rfunit [swap] |\n"
                    "          rf <command> (run on the RF unit) | rpt <command> (run on the repeater) |\n"
                    "          limit [high|low|loss|temp|batt|signal|lost|default] [value|off] |\n"
                    "          alarms | ack [idx [alarm]] | save | clear | help"));
@@ -1979,6 +2007,19 @@ void handleCommand(String line) {
   else if (cmd == "alarms") printAlarms();
   else if (cmd == "ack")    ackCommand(rest);
   else if (cmd == "repeater") repeaterCommand(rest);
+  else if (cmd == "rfunit" && rest.equalsIgnoreCase("swap")) {
+    // Wiring test: exchanges the link's RX and TX pins until the next restart
+    if (!WS_ENABLE_LINK) { Serial.println("No RF unit in this build."); return; }
+    bool sw;
+    portENTER_CRITICAL(&mux);
+    sw = rfu.swapped = !rfu.swapped;
+    rfu.rxBytes = 0; rfu.echoes = 0;
+    portEXIT_CRITICAL(&mux);
+    WS_LINK_SERIAL.setPins(sw ? WS_LINK_TX : WS_LINK_RX, sw ? WS_LINK_RX : WS_LINK_TX);
+    wsLinkClaimRxPin(sw ? WS_LINK_TX : WS_LINK_RX);
+    Serial.printf("RS485 pins now RX %d  TX %d (%s, not saved). Wait a few seconds, then run 'rfunit'.\n",
+                  sw ? WS_LINK_TX : WS_LINK_RX, sw ? WS_LINK_RX : WS_LINK_TX, sw ? "swapped" : "back to default");
+  }
   else if (cmd == "rfunit") {
     if (WS_ENABLE_LINK) {
       printRfUnit();

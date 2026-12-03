@@ -1,6 +1,8 @@
 #pragma once
 #include <Arduino.h>
 #include "wheelstat_proto.h"
+#include <driver/gpio.h>
+#include <soc/gpio_periph.h>   // GPIO_PIN_MUX_REG, PIN_FUNC_SELECT, PIN_FUNC_GPIO
 
 // WheelStat wired link between the display unit and the RF unit (RS485, half duplex).
 // Shared by wheelstat_scanner and wheelstat_rfunit: keep both copies identical.
@@ -122,9 +124,21 @@ struct WsLinkParser {
   }
 };
 
+// Makes the link's RX pin a plain input. Needed on the Waveshare S3: GPIO43 is UART0's TX
+// pin, the boot ROM leaves UART0 driving it (idle high), and the ESP-IDF 5.x UART driver only
+// routes the pin's input to our UART without taking it back, so the transceiver's receive
+// output could never pull it low and nothing was received. Harmless on the other boards.
+inline void wsLinkClaimRxPin(int pin) {
+  if (pin < 0) return;
+  PIN_FUNC_SELECT(GPIO_PIN_MUX_REG[pin], PIN_FUNC_GPIO);   // detach the pin from UART0
+  gpio_set_direction((gpio_num_t)pin, GPIO_MODE_INPUT);    // output off, input on
+  gpio_pullup_en((gpio_num_t)pin);                         // idle high if the bus floats
+}
+
 inline void wsLinkBegin() {
   WS_LINK_SERIAL.setRxBufferSize(1024);
   WS_LINK_SERIAL.begin(WS_LINK_BAUD, SERIAL_8N1, WS_LINK_RX, WS_LINK_TX);
+  wsLinkClaimRxPin(WS_LINK_RX);
 #if WS_LINK_DE >= 0
   pinMode(WS_LINK_DE, OUTPUT);
   digitalWrite(WS_LINK_DE, LOW);      // receive

@@ -26,6 +26,12 @@
     RS485 DE + /RE   GPIO25               D1 (GPIO3)     (tie DE and /RE together)
     CC1101 SCK/MISO/MOSI/CS/GDO0  18/19/23/5/4    D2/D3/D4/D5/D10 (GPIO4/5/6/7/10)
   Wire A to the display's 485_A terminal, B to 485_B and GND to GND.
+  Automatic-direction modules (e.g. "TTL485 V2": VCC, GND, TXD, RXD, no DE/RE pins) need no
+  DE wire (GPIO25 / D1 then stays unconnected). Their TXD/RXD labels are not consistent between
+  makers: if nothing arrives, swap the two wires (wrong way round does no harm at 3.3 V).
+  Power them from 3.3 V, and remove the module's 120R resistor (marked "121") if the link
+  shows bad frames: the display's transceiver also switches direction by itself and relies
+  on bias resistors for the 1 bits.
 
   Commands (from the display with "rf <command>", or USB serial 115200, newline):
     radio | radio ble|433|both | radio profile <idx> | filter [on|off] | status |
@@ -70,6 +76,8 @@ static volatile uint32_t lastPollMs  = 0;
 static volatile uint32_t pollsTotal  = 0;
 static volatile uint32_t framesSent  = 0;    // DATA frames carrying packets
 static volatile uint32_t retries     = 0;    // DATA frames repeated because the ack did not come
+static volatile uint32_t rxBytes     = 0;    // raw bytes received on the link (wiring check)
+static volatile uint32_t otherFrames = 0;    // good frames that were not polls (our own answers heard back)
 static volatile uint8_t  wantMode    = 0;    // settings from the display's last poll
 static volatile uint8_t  wantProfile = 0xFF;
 static volatile uint8_t  wantFilter  = 0xFF;
@@ -105,6 +113,7 @@ void relayPrintLink(Print& out) {
              displayConnected() ? "CONNECTED" : "no polls from the display unit",
              (unsigned long)pollsTotal, (unsigned long)framesSent, (unsigned long)retries,
              (unsigned long)parser.crcErrors);
+  out.printf("Link received : %lu bytes, %lu other frames\n", (unsigned long)rxBytes, (unsigned long)otherFrames);
   wsLinkPrintPins(out);
 }
 
@@ -200,9 +209,10 @@ static void answerPoll(const uint8_t* payload, size_t plen) {
 static void linkTask(void*) {
   for (;;) {
     while (WS_LINK_SERIAL.available()) {
+      rxBytes = rxBytes + 1;
       if (!parser.feed((uint8_t)WS_LINK_SERIAL.read())) continue;
       // Our own DATA frames come back here on transceivers whose receiver stays on: ignore them
-      if (parser.type != WS_LINK_POLL || parser.len < sizeof(WsLinkPoll)) continue;
+      if (parser.type != WS_LINK_POLL || parser.len < sizeof(WsLinkPoll)) { otherFrames = otherFrames + 1; continue; }
       answerPoll(parser.buf, parser.len);
     }
     vTaskDelay(1);
@@ -244,6 +254,23 @@ void loop() {
   if (c != wasConnected) {
     wasConnected = c;
     Serial.println(c ? "Display unit connected" : "Display unit not polling - check the RS485 wiring");
+  }
+
+  // Bench wiring check on USB serial: what arrives while the display is not heard
+  static uint32_t lastDiag = 0, lastBytes = 0, lastBad = 0;
+  if (!c && millis() - lastDiag >= 5000) {
+    lastDiag = millis();
+    uint32_t b = rxBytes, bad = parser.crcErrors;
+    uint32_t nb = b - lastBytes, nbad = bad - lastBad;
+    lastBytes = b; lastBad = bad;
+    Serial.printf("Link check: no polls from the display; last 5 s: %lu bytes, %lu bad frames. ", (unsigned long)nb,
+                  (unsigned long)nbad);
+    if (nb == 0)
+      Serial.printf("Nothing arrives: check the module's receive output -> GPIO%d and its transmit input <- GPIO%d "
+                    "(auto-direction modules such as TTL485 V2: try swapping TXD/RXD; with DE/RE pins: both -> GPIO%d), "
+                    "VCC 3.3 V, A-A, B-B, GND. On the display run 'rfunit'.\n", WS_LINK_RX, WS_LINK_TX, WS_LINK_DE);
+    else
+      Serial.println("Bytes arrive but no valid poll: A/B swapped, a 120R terminator loading the bus, or noise.");
   }
 
   relayLoop();
