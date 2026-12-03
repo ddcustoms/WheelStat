@@ -29,7 +29,12 @@
     repeater scan   list TPMS repeaters (from this project) currently in range
     repeater add <idx>  pair with one from that list; repeater unpair  forget it
     repeater mac <mac>  pair by MAC address instead
-    save            store monitored sensors in flash (also done on add/remove)
+    rfunit          RS485 link status and what the RF unit reports (builds with WS_ENABLE_LINK 1,
+                    the default on the ESP32-S3: sensors are then received by wheelstat_rfunit,
+                    which follows the radio and filter settings saved here)
+    rf <command>    run a command on the RF unit (its only console), e.g. rf status, rf verbose on
+    rpt <command>   run a command on the paired repeater over ESP-NOW, e.g. rpt status
+    save          store monitored sensors in flash (also done on add/remove)
     clear           remove all monitored sensors
     help
 
@@ -44,6 +49,19 @@
 // #define WS_ENABLE_433 0   // uncomment to build without RadioLib (433 MHz support disabled)
 
 #include <Arduino.h>
+
+// WS_ENABLE_LINK 1: sensors are received by a separate RF unit (wheelstat_rfunit) connected
+// over RS485 (wheelstat_link.h), and this unit's own BLE and CC1101 are not used. Default
+// on the ESP32-S3 (Waveshare 5B: no free pins for a CC1101, and its radio is kept for
+// Wi-Fi and ESP-NOW); 0 = receive with this board's own radios.
+#ifndef WS_ENABLE_LINK
+  #if defined(CONFIG_IDF_TARGET_ESP32S3)
+    #define WS_ENABLE_LINK 1
+  #else
+    #define WS_ENABLE_LINK 0
+  #endif
+#endif
+
 #include <BLEDevice.h>
 #include <BLEUtils.h>
 #include <BLEScan.h>
@@ -54,6 +72,7 @@
 #include "wheelstat_decoders.h"
 #include "wheelstat_proto.h"
 #include "wheelstat_433.h"
+#include "wheelstat_link.h"  // RS485 link to the RF unit (used when WS_ENABLE_LINK is 1)
 #include "wheelstat_gui.h"   // touchscreen UI (ESP32-S3 / Waveshare 5B only; empty stubs otherwise)
 #include <WiFi.h>
 #include <esp_now.h>
@@ -151,7 +170,8 @@ struct RxItem {
   uint8_t  profile;          // 433 only
   int8_t   rssi;
   uint32_t seenMs;           // millis() when it was actually received (repeater age subtracted)
-  uint8_t  len;
+  char     name[WS_DEV_NAME_LEN + 1];   // BLE only: advertised device name ("" if none)
+  uint8_t  len;              // 0 = no manufacturer data (only listed by "scan", never decoded)
   uint8_t  data[WS_MAX_DATA];
 };
 
@@ -236,6 +256,49 @@ struct Discovered {
 volatile RepeaterMode rptMode        = RPT_AUTO;
 RepeaterInfo          rpt;
 Discovered            seenRpt[MAX_DISCOVERED];
+
+// RF unit on the RS485 link (WS_ENABLE_LINK). Written by the link task under mux.
+struct RfUnitInfo {
+  uint32_t lastReplyMs  = 0;        // millis() of the last good DATA frame
+  uint32_t lastHbMs     = 0;        // millis() of the last heartbeat
+  uint32_t polls        = 0;
+  uint32_t replies      = 0;        // good DATA frames
+  uint32_t noReply      = 0;        // polls without a good answer in time
+  uint32_t dupFrames    = 0;        // repeats of a frame we already had (our ack was lost)
+  uint32_t badFrames    = 0;        // CRC errors
+  uint32_t uptimeS      = 0;
+  uint32_t forwarded    = 0;
+  uint8_t  sensorsSeen  = 0;
+  uint16_t lastTpmsAgeS = 0xFFFF;
+  uint8_t  flags        = 0;
+  uint8_t  radioMode    = 0;
+  uint8_t  rfProfile    = 0;
+};
+RfUnitInfo rfu;
+
+// Remote console: "rf <command>" runs a command on the RF unit, "rpt <command>" on the paired
+// repeater. Their output arrives as text packets (link task / ESP-NOW callback) and waits
+// here for loop(). Guarded by mux.
+enum TextSrc : uint8_t { TXT_RFUNIT = 1, TXT_RPT = 2 };
+static const size_t   TXTQ_LEN        = 24;
+static const uint32_t REMOTE_IDLE_MS  = 4000;   // remote command given up after this long without output
+static const uint32_t RPT_RESEND_MS   = 1500;   // repeater command sent again if nothing came back
+static const int      RPT_SENDS       = 3;
+
+struct TextItem {
+  uint8_t src;               // TextSrc
+  uint8_t cmdId;             // command it answers (0 = message the unit printed by itself)
+  uint8_t flags;             // WS_TEXT_END
+  uint8_t len;
+  char    text[WS_TEXT_MAX];
+};
+TextItem txtq[TXTQ_LEN];
+size_t   txtHead = 0, txtCount = 0;
+uint32_t txtDropped = 0;
+uint8_t  rfCmdId = 0;                  // command riding in every poll until its answer ends (0 = none)
+uint8_t  rfCmdLen = 0;
+char     rfCmdText[WS_CMD_MAX];
+uint8_t  cmdCounter = 0;               // last command id used (random start: see setup())
 
 // ------------------------------------------------------------------
 // Helpers
@@ -551,6 +614,54 @@ const char* repeaterStateName(RepeaterState st) {
   return "?";
 }
 
+// A forwarded sensor or 433 packet (from the repeater or the RF unit) -> queue item.
+// seenMs is when the sensor was actually heard (the sender's ageMs subtracted).
+// False if the packet is malformed or older than this unit's uptime (its time can't be shown).
+bool pktToRxItem(const uint8_t* data, int len, uint8_t via, RxItem& it) {
+  memset(&it, 0, sizeof(it));
+  if (len < (int)sizeof(WsPktHdr)) return false;
+  uint8_t type = data[offsetof(WsPktHdr, type)];
+  uint32_t ageMs;
+  if (type == WS_PKT_SENSOR) {
+    const size_t hdrLen = offsetof(WsSensorPkt, data);
+    if (len < (int)hdrLen) return false;
+    WsSensorPkt sp;
+    memset(&sp, 0, sizeof(sp));
+    memcpy(&sp, data, ((size_t)len < sizeof(sp)) ? (size_t)len : sizeof(sp));
+    // len 0: a device without manufacturer data, sent only while the filter is off (for "scan")
+    if (sp.len > WS_MAX_DATA || (size_t)len < hdrLen + sp.len) return false;
+    it.radio  = WS_RADIO_BLE;
+    memcpy(it.mac, sp.mac, 6);
+    memcpy(it.name, sp.name, WS_DEV_NAME_LEN);
+    it.name[WS_DEV_NAME_LEN] = 0;
+    it.family = sp.family;
+    it.rssi   = sp.rssi;
+    it.len    = sp.len;
+    memcpy(it.data, sp.data, sp.len);
+    ageMs     = sp.ageMs;
+  } else if (type == WS_PKT_RF433) {
+    const size_t hdrLen = offsetof(WsRf433Pkt, data);
+    if (len < (int)hdrLen) return false;
+    WsRf433Pkt rp;
+    memset(&rp, 0, sizeof(rp));
+    memcpy(&rp, data, ((size_t)len < sizeof(rp)) ? (size_t)len : sizeof(rp));
+    if (rp.len == 0 || rp.len > WS_MAX_DATA || (size_t)len < hdrLen + rp.len) return false;
+    it.radio   = WS_RADIO_433;
+    it.profile = rp.profile;
+    it.rssi    = rp.rssi;
+    it.len     = rp.len;
+    memcpy(it.data, rp.data, rp.len);
+    ageMs      = rp.ageMs;
+  } else {
+    return false;
+  }
+  it.via = via;
+  uint32_t now = millis();
+  if (ageMs >= now) return false;
+  it.seenMs = now - ageMs;
+  return true;
+}
+
 // Runs in the WiFi task - keep it short. Handles heartbeats (status) and forwarded sensor data.
 void handleNowPacket(const uint8_t* src, const uint8_t* data, int len, int rssi) {
   if (len < (int)sizeof(WsPktHdr)) return;
@@ -604,44 +715,18 @@ void handleNowPacket(const uint8_t* src, const uint8_t* data, int len, int rssi)
     }
     portEXIT_CRITICAL(&mux);
   }
+  else if (h.type == WS_PKT_TEXT) {
+    // Console output of the paired repeater ("rpt <command>"), sent to us by unicast
+    portENTER_CRITICAL(&mux);
+    if (rpt.paired && macEq(rpt.mac, src)) textPushLocked(TXT_RPT, data, (size_t)len);
+    portEXIT_CRITICAL(&mux);
+  }
   else if (h.type == WS_PKT_SENSOR || h.type == WS_PKT_RF433) {
     // Forwarded BLE advert or 433 frame: queue it for loop(), which updates the sensors
     // and the scan list (no String work here)
     RxItem it;
-    memset(&it, 0, sizeof(it));
-    uint32_t ageMs;
-    if (h.type == WS_PKT_SENSOR) {
-      const size_t hdrLen = offsetof(WsSensorPkt, data);
-      if (len < (int)hdrLen) return;
-      WsSensorPkt sp;
-      memset(&sp, 0, sizeof(sp));
-      memcpy(&sp, data, ((size_t)len < sizeof(sp)) ? (size_t)len : sizeof(sp));
-      if (sp.len == 0 || sp.len > WS_MAX_DATA || (size_t)len < hdrLen + sp.len) return;
-      it.radio  = WS_RADIO_BLE;
-      memcpy(it.mac, sp.mac, 6);
-      it.family = sp.family;
-      it.rssi   = sp.rssi;
-      it.len    = sp.len;
-      memcpy(it.data, sp.data, sp.len);
-      ageMs     = sp.ageMs;
-    } else {
-      const size_t hdrLen = offsetof(WsRf433Pkt, data);
-      if (len < (int)hdrLen) return;
-      WsRf433Pkt rp;
-      memset(&rp, 0, sizeof(rp));
-      memcpy(&rp, data, ((size_t)len < sizeof(rp)) ? (size_t)len : sizeof(rp));
-      if (rp.len == 0 || rp.len > WS_MAX_DATA || (size_t)len < hdrLen + rp.len) return;
-      it.radio   = WS_RADIO_433;
-      it.profile = rp.profile;
-      it.rssi    = rp.rssi;
-      it.len     = rp.len;
-      memcpy(it.data, rp.data, rp.len);
-      ageMs      = rp.ageMs;
-    }
-    it.via = VIA_RPT;
+    if (!pktToRxItem(data, len, VIA_RPT, it)) return;
     uint32_t now = millis();
-    if (ageMs >= now) return;                            // heard before this unit booted: its true time can't be shown
-    it.seenMs = now - ageMs;                             // when the repeater actually heard it
 
     portENTER_CRITICAL(&mux);
     if (rptMode != RPT_OFF && rpt.paired && macEq(rpt.mac, src)) {
@@ -657,6 +742,35 @@ void rxPushLocked(const RxItem& it) {
   if (rxCount >= RXQ_LEN) { rxDropped++; return; }
   rxq[(rxHead + rxCount) % RXQ_LEN] = it;
   rxCount++;
+}
+
+// Text queue (remote console). textPushLocked must be called with the mux held.
+void textPushLocked(uint8_t src, const uint8_t* pkt, size_t len) {
+  const size_t off = offsetof(WsTextPkt, text);
+  if (len < off) return;
+  if (txtCount >= TXTQ_LEN) { txtDropped++; return; }
+  TextItem& t = txtq[(txtHead + txtCount) % TXTQ_LEN];
+  size_t n = len - off;
+  if (n > WS_TEXT_MAX) n = WS_TEXT_MAX;
+  t.src   = src;
+  t.cmdId = pkt[offsetof(WsTextPkt, cmdId)];
+  t.flags = pkt[offsetof(WsTextPkt, flags)];
+  t.len   = (uint8_t)n;
+  memcpy(t.text, pkt + off, n);
+  txtCount++;
+}
+
+bool textPop(TextItem& t) {
+  bool ok = false;
+  portENTER_CRITICAL(&mux);
+  if (txtCount) {
+    t = txtq[txtHead];
+    txtHead = (txtHead + 1) % TXTQ_LEN;
+    txtCount--;
+    ok = true;
+  }
+  portEXIT_CRITICAL(&mux);
+  return ok;
 }
 
 bool rxPop(RxItem& it) {
@@ -701,7 +815,8 @@ void ingestRx(const RxItem& it) {
     fam = (it.family > FAM_NONE && it.family < FAM_COUNT) ? (TpmsFamily)it.family : familyFromMac(key);
   }
 
-  noteFound(key, it.radio, it.via, it.rssi, fam, String(), it.data, it.len);
+  noteFound(key, it.radio, it.via, it.rssi, fam, String(it.name), it.data, it.len);
+  if (it.len == 0) return;                               // nothing to decode (name-only advert)
 
   portENTER_CRITICAL(&mux);
   int si = findSensor(key);
@@ -726,6 +841,299 @@ void ingestRx(const RxItem& it) {
 void serviceRx() {
   RxItem it;
   while (rxPop(it)) ingestRx(it);
+}
+
+// ------------------------------------------------------------------
+// RS485 link to the RF unit (only started when WS_ENABLE_LINK is 1)
+// The link task polls the RF unit every WS_LINK_POLL_MS. Its sensor packets count as LOCAL
+// reception (the RF unit is this unit's own receiver) and go through the receive queue.
+// ------------------------------------------------------------------
+bool rfUnitConnected() {
+  uint32_t t;
+  portENTER_CRITICAL(&mux);
+  t = rfu.lastReplyMs;
+  portEXIT_CRITICAL(&mux);
+  return t != 0 && millis() - t < WS_LINK_LOST_MS;
+}
+
+// Packets of one DATA frame (entries start after the seq byte): [len][packet] ...
+void linkHandleData(const uint8_t* p, size_t n) {
+  size_t i = 1;
+  while (i < n) {
+    size_t len = p[i];
+    if (len == 0 || i + 1 + len > n) break;
+    const uint8_t* pkt = p + i + 1;
+    i += 1 + len;
+    if (len < sizeof(WsPktHdr)) continue;
+    WsPktHdr h;
+    memcpy(&h, pkt, sizeof(h));
+    if (!wsHdrValid(h)) continue;
+
+    if (h.type == WS_PKT_HEARTBEAT) {
+      if (len < sizeof(WsHeartbeat)) continue;
+      WsHeartbeat hb;
+      memcpy(&hb, pkt, sizeof(hb));
+      if (hb.role != WS_ROLE_RFUNIT) continue;
+      portENTER_CRITICAL(&mux);
+      rfu.lastHbMs     = millis();
+      rfu.uptimeS      = hb.uptimeS;
+      rfu.forwarded    = hb.forwarded;
+      rfu.sensorsSeen  = hb.sensorsSeen;
+      rfu.lastTpmsAgeS = hb.lastTpmsAgeS;
+      rfu.flags        = hb.flags;
+      rfu.radioMode    = hb.radioMode;
+      rfu.rfProfile    = hb.rfProfile;
+      portEXIT_CRITICAL(&mux);
+    } else if (h.type == WS_PKT_TEXT) {
+      // RF unit console output; the end of a command's answer stops it riding in the polls
+      portENTER_CRITICAL(&mux);
+      textPushLocked(TXT_RFUNIT, pkt, len);
+      if (len >= offsetof(WsTextPkt, text) && (pkt[offsetof(WsTextPkt, flags)] & WS_TEXT_END) &&
+          pkt[offsetof(WsTextPkt, cmdId)] == rfCmdId)
+        rfCmdId = 0;
+      portEXIT_CRITICAL(&mux);
+    } else {
+      RxItem it;
+      if (!pktToRxItem(pkt, (int)len, VIA_LOCAL, it)) continue;
+      portENTER_CRITICAL(&mux);
+      rxPushLocked(it);
+      portEXIT_CRITICAL(&mux);
+    }
+  }
+}
+
+void linkTask(void*) {
+  static WsLinkParser parser;
+  static uint8_t frame[WS_LINK_MAX_PAYLOAD + 6];
+  static uint8_t pollBuf[sizeof(WsLinkPoll) + WS_CMD_MAX];
+  static_assert(sizeof(pollBuf) <= WS_LINK_MAX_PAYLOAD, "poll with a command must fit in one frame");
+  uint8_t lastSeq = 0;                       // last DATA frame accepted; acknowledged in every poll
+  TickType_t wake = xTaskGetTickCount();
+  for (;;) {
+    vTaskDelayUntil(&wake, pdMS_TO_TICKS(WS_LINK_POLL_MS));
+
+    // The poll acknowledges the last frame and carries the radio settings saved here
+    WsLinkPoll poll;
+    poll.ackSeq    = lastSeq;
+    poll.radioMode = radioMode;
+    poll.rfProfile = rf433ActiveProfile();
+    poll.filter    = prefixFilter ? 1 : 0;
+    // A pending console command (rf <command>) goes in every poll until its answer ends
+    size_t plen = sizeof(poll);
+    portENTER_CRITICAL(&mux);
+    poll.cmdId = rfCmdId;
+    if (rfCmdId) {
+      memcpy(pollBuf + sizeof(poll), rfCmdText, rfCmdLen);
+      plen += rfCmdLen;
+    }
+    portEXIT_CRITICAL(&mux);
+    memcpy(pollBuf, &poll, sizeof(poll));
+    while (WS_LINK_SERIAL.available()) WS_LINK_SERIAL.read();   // leftovers belong to an earlier poll
+    parser.reset();
+    size_t fl = wsLinkBuild(frame, WS_LINK_POLL, pollBuf, (uint8_t)plen);
+    wsLinkSend(frame, fl);
+
+    bool got = false;
+    uint32_t t0 = millis();
+    while (!got && millis() - t0 < WS_LINK_REPLY_MS) {
+      while (WS_LINK_SERIAL.available()) {
+        if (!parser.feed((uint8_t)WS_LINK_SERIAL.read())) continue;
+        if (parser.type != WS_LINK_DATA || parser.len < 1) continue;   // e.g. our own poll echoed back
+        got = true;
+        break;
+      }
+      if (!got) vTaskDelay(1);
+    }
+
+    uint8_t seq = got ? parser.buf[0] : 0;
+    bool dup = got && seq != 0 && seq == lastSeq;
+    portENTER_CRITICAL(&mux);
+    rfu.polls++;
+    rfu.badFrames = parser.crcErrors;
+    if (got) { rfu.replies++; rfu.lastReplyMs = millis(); }
+    else     rfu.noReply++;
+    if (dup) rfu.dupFrames++;
+    portEXIT_CRITICAL(&mux);
+
+    // seq 0 = nothing in it; a repeat (our ack was lost) is already in hand
+    if (!got || seq == 0 || dup) continue;
+    lastSeq = seq;
+    linkHandleData(parser.buf, parser.len);
+  }
+}
+
+void startLink() {
+  wsLinkBegin();
+  xTaskCreate(linkTask, "link", 4096, nullptr, 3, nullptr);
+  Serial.println("Receiving through the RF unit on RS485 (this board's own BLE and CC1101 are not used)");
+  wsLinkPrintPins(Serial);
+}
+
+void printRfUnit() {
+  RfUnitInfo r;
+  portENTER_CRITICAL(&mux);
+  r = rfu;
+  portEXIT_CRITICAL(&mux);
+  uint32_t now = millis();
+  bool conn = rfUnitConnected();
+
+  Serial.printf("RF unit       : %s\n", conn ? "CONNECTED" :
+                (r.replies ? "NOT ANSWERING" : "never answered - check power and wiring (A-A, B-B, GND)"));
+  if (r.lastReplyMs) Serial.printf("Last answer   : %lu ms ago\n", (unsigned long)(now - r.lastReplyMs));
+  Serial.printf("Link          : %lu polls, %lu answered, %lu unanswered, %lu repeats, %lu bad frames\n",
+                (unsigned long)r.polls, (unsigned long)r.replies, (unsigned long)r.noReply,
+                (unsigned long)r.dupFrames, (unsigned long)r.badFrames);
+  wsLinkPrintPins(Serial);
+  if (r.lastHbMs) {
+    Serial.printf("RF unit up    : %lu s, forwarded %lu packets\n", (unsigned long)r.uptimeS, (unsigned long)r.forwarded);
+    Serial.printf("RF unit radio : %s  (BLE %s, 433 %s), 433 profile %u\n", wsRadioModeName(r.radioMode),
+                  !(r.radioMode & WS_RADIO_BLE) ? "off" : ((r.flags & WS_FLAG_BLE_OK) ? "OK" : "FAULT"),
+                  !(r.radioMode & WS_RADIO_433) ? "off" : ((r.flags & WS_FLAG_RF433_OK) ? "OK" : "NOT RUNNING"),
+                  (unsigned)r.rfProfile);
+    Serial.printf("RF unit filter: %s\n", (r.flags & WS_FLAG_FILTER_OFF) ? "OFF (forwarding every BLE device)" : "ON");
+    if (r.lastTpmsAgeS == 0xFFFF) Serial.printf("TPMS heard    : %u sensor(s) in last 60 s, none yet\n", r.sensorsSeen);
+    else Serial.printf("TPMS heard    : %u sensor(s) in last 60 s, newest %u s ago\n", r.sensorsSeen, r.lastTpmsAgeS);
+  }
+}
+
+// Called from loop(): announces the RF unit appearing / disappearing
+void serviceRfUnit() {
+  if (!WS_ENABLE_LINK) return;
+  static bool was = false;
+  static bool everConnected = false;
+  bool now = rfUnitConnected();
+  if (now == was) return;
+  was = now;
+  if (now) { everConnected = true; Serial.println("RF unit connected"); }
+  else if (everConnected) Serial.println("WARNING: RF unit not answering - no tyre data until it is back");
+}
+
+// ------------------------------------------------------------------
+// Remote console (rf / rpt)
+// ------------------------------------------------------------------
+
+// Text the RF unit or repeater printed by itself (or late output of a command that timed
+// out), each line tagged with where it came from
+void printUnsolicited(const TextItem& t) {
+  static bool lineStart[3] = {true, true, true};
+  bool& ls = lineStart[t.src < 3 ? t.src : 0];
+  const char* tag = (t.src == TXT_RPT) ? "[Repeater] " : "[RF unit] ";
+  for (size_t i = 0; i < t.len; i++) {
+    if (ls) { Serial.print(tag); ls = false; }
+    Serial.write((uint8_t)t.text[i]);
+    if (t.text[i] == '\n') ls = true;
+  }
+}
+
+// Called from loop(): prints whatever the remote units sent outside a command
+void serviceRemoteText() {
+  TextItem t;
+  while (textPop(t)) printUnsolicited(t);
+}
+
+bool sendRepeaterCmd(const uint8_t* mac, uint8_t id, const String& text) {
+  if (!esp_now_is_peer_exist(mac)) {          // unicast: ESP-NOW acknowledges and retries it
+    esp_now_peer_info_t peer = {};
+    memcpy(peer.peer_addr, mac, 6);
+    peer.channel = 0;
+    peer.ifidx   = WIFI_IF_STA;
+    peer.encrypt = false;
+    if (esp_now_add_peer(&peer) != ESP_OK) return false;
+  }
+  WsCmdPkt p;
+  memset(&p, 0, sizeof(p));
+  wsInitHdr(p.h, WS_PKT_CMD);
+  p.cmdId = id;
+  size_t n = text.length();
+  if (n > WS_CMD_MAX) n = WS_CMD_MAX;
+  memcpy(p.text, text.c_str(), n);
+  return esp_now_send(mac, (const uint8_t*)&p, offsetof(WsCmdPkt, text) + n) == ESP_OK;
+}
+
+// Runs a console command on the RF unit or the repeater and prints its output here. Blocks
+// until the answer ends (or nothing arrives for REMOTE_IDLE_MS); sensor data keeps flowing.
+void remoteCommand(uint8_t target, String text) {
+  text.trim();
+  const char* who = (target == TXT_RFUNIT) ? "RF unit" : "Repeater";
+  if (text.length() == 0) {
+    Serial.printf("Usage: %s <command>   runs a command on the %s, e.g. %s status / %s help\n",
+                  target == TXT_RFUNIT ? "rf" : "rpt", who, target == TXT_RFUNIT ? "rf" : "rpt",
+                  target == TXT_RFUNIT ? "rf" : "rpt");
+    return;
+  }
+  if (text.length() > WS_CMD_MAX) { Serial.printf("Command too long (max %d characters)\n", WS_CMD_MAX); return; }
+
+  uint8_t mac[6] = {0};
+  if (target == TXT_RFUNIT) {
+    if (!WS_ENABLE_LINK) { Serial.println("This build receives with its own radios (WS_ENABLE_LINK 0): no RF unit."); return; }
+    if (!rfUnitConnected()) { Serial.println("RF unit not connected - check its power and the RS485 wiring."); return; }
+  } else {
+    bool paired;
+    portENTER_CRITICAL(&mux);
+    paired = rpt.paired;
+    memcpy(mac, rpt.mac, 6);
+    portEXIT_CRITICAL(&mux);
+    if (!paired) { Serial.println("No repeater paired - use 'repeater scan' and 'repeater add <idx>'."); return; }
+    if (repeaterState() != RS_ACTIVE) Serial.println("Note: the repeater has not been heard recently - trying anyway.");
+  }
+
+  serviceRemoteText();                         // anything already waiting is not part of this answer
+  if (++cmdCounter == 0) cmdCounter = 1;
+  uint8_t id = cmdCounter;
+  if (target == TXT_RFUNIT) {
+    portENTER_CRITICAL(&mux);
+    memcpy(rfCmdText, text.c_str(), text.length());
+    rfCmdLen = (uint8_t)text.length();
+    rfCmdId = id;
+    portEXIT_CRITICAL(&mux);
+  } else if (!sendRepeaterCmd(mac, id, text)) {
+    Serial.println("ESP-NOW send failed.");
+    return;
+  }
+
+  uint32_t lastAct = millis(), lastSend = lastAct;
+  int  sends = 1;
+  bool any = false, done = false, lineStart = true;
+  while (!done) {
+    TextItem t;
+    while (!done && textPop(t)) {
+      if (t.src == target && t.cmdId == id) {
+        any = true;
+        lastAct = millis();
+        if (t.len) {
+          Serial.write((const uint8_t*)t.text, t.len);
+          lineStart = t.text[t.len - 1] == '\n';
+        }
+        if (t.flags & WS_TEXT_END) done = true;
+      } else {
+        printUnsolicited(t);
+      }
+    }
+    if (done) break;
+    uint32_t now = millis();
+    if (target == TXT_RPT && !any) {
+      // ESP-NOW has its own retries; this covers a repeater busy with a BLE scan slice
+      if (sends < RPT_SENDS && now - lastSend >= RPT_RESEND_MS) {
+        sendRepeaterCmd(mac, id, text);
+        sends++;
+        lastSend = now;
+      }
+      if (sends >= RPT_SENDS && now - lastSend >= RPT_RESEND_MS) break;
+    } else if (now - lastAct >= REMOTE_IDLE_MS) {
+      break;
+    }
+    if (target == TXT_RFUNIT && !rfUnitConnected()) break;
+    serviceRx();                               // keep sensor data moving while we wait
+    delay(5);
+  }
+
+  if (target == TXT_RFUNIT) {
+    portENTER_CRITICAL(&mux);
+    if (rfCmdId == id) rfCmdId = 0;
+    portEXIT_CRITICAL(&mux);
+  }
+  if (!lineStart) Serial.println();
+  if (!done) Serial.printf("(%s: %s)\n", who, any ? "answer incomplete - it stopped sending" : "no answer");
 }
 
 // The receive callback signature differs between arduino-esp32 core 2.x and 3.x
@@ -904,13 +1312,17 @@ void doScanCommand(int seconds) {
 
   uint8_t m = radioMode;
   bool rptOn = rptMode != RPT_OFF && rpt.paired;
-  Serial.printf("Scanning for %d s (local %s%s%s)...\n", seconds, wsRadioModeName(m),
-                (m & WS_RADIO_433) && !rf433Ok() ? " - 433 receiver not running, see 'radio'" : "",
-                rptOn ? " + repeater" : "");
+  if (WS_ENABLE_LINK)
+    Serial.printf("Scanning for %d s (RF unit %s%s%s)...\n", seconds, wsRadioModeName(m),
+                  rfUnitConnected() ? "" : " - RF unit NOT CONNECTED, see 'rfunit'", rptOn ? " + repeater" : "");
+  else
+    Serial.printf("Scanning for %d s (local %s%s%s)...\n", seconds, wsRadioModeName(m),
+                  (m & WS_RADIO_433) && !rf433Ok() ? " - 433 receiver not running, see 'radio'" : "",
+                  rptOn ? " + repeater" : "");
   uint32_t t0 = millis();
   while (millis() - t0 < (uint32_t)seconds * 1000) {
-    if (m & WS_RADIO_BLE) runScan(1);
-    else                  delay(50);
+    if ((m & WS_RADIO_BLE) && pScan) runScan(1);
+    else                             delay(50);
     serviceRx();
   }
 
@@ -1434,7 +1846,8 @@ void printHelp() {
                    "          pos <idx> 1L..4R|spare|none |\n"
                    "          remove <idx> | sensors | monitor on|off | filter on|off |\n"
                    "          radio [ble|433|both] | radio profile <idx> |\n"
-                   "          repeater [auto|on|off|scan|add <idx>|unpair|mac <mac>] |\n"
+                   "          repeater [auto|on|off|scan|add <idx>|unpair|mac <mac>] | rfunit |\n"
+                   "          rf <command> (run on the RF unit) | rpt <command> (run on the repeater) |\n"
                    "          limit [high|low|loss|temp|batt|signal|lost|default] [value|off] |\n"
                    "          alarms | ack [idx [alarm]] | save | clear | help"));
 }
@@ -1454,16 +1867,28 @@ void printRadio() {
   portENTER_CRITICAL(&mux);
   dropped = rxDropped;
   portEXIT_CRITICAL(&mux);
-  Serial.printf("Radio mode    : %s (local radios; repeater data is used either way)\n", wsRadioModeName(radioMode));
-  Serial.printf("BLE scanner   : %s\n", (radioMode & WS_RADIO_BLE) ? "on" : "off");
-  rf433PrintStatus(Serial);
+  if (WS_ENABLE_LINK) {
+    // The RF unit does the receiving; it follows the settings saved here
+    Serial.printf("Radio mode    : %s, 433 profile %u (set on the RF unit; repeater data is used either way)\n",
+                  wsRadioModeName(radioMode), (unsigned)rf433ActiveProfile());
+    printRfUnit();
+  } else {
+    Serial.printf("Radio mode    : %s (local radios; repeater data is used either way)\n", wsRadioModeName(radioMode));
+    Serial.printf("BLE scanner   : %s\n", (radioMode & WS_RADIO_BLE) ? "on" : "off");
+    rf433PrintStatus(Serial);
+  }
   if (dropped) Serial.printf("Receive queue : %lu packets dropped (queue full)\n", (unsigned long)dropped);
 }
 
 void radioCommand(String rest) {
   String sub = nextWord(rest);
   sub.toLowerCase();
-  if (sub.length() == 0) { printRadio(); return; }
+  if (sub.length() == 0) {
+    printRadio();
+    // The RF unit's own report: CC1101 state, profiles, frame counters
+    if (WS_ENABLE_LINK && rfUnitConnected()) remoteCommand(TXT_RFUNIT, "radio");
+    return;
+  }
   if (sub == "profile") {
     int idx = rest.toInt();
     if (rest.length() == 0 || !isDigit(rest[0]) || idx >= RF433_PROFILE_COUNT || !rf433SetProfile((uint8_t)idx)) {
@@ -1479,9 +1904,9 @@ void radioCommand(String rest) {
   radioMode = m;
   rf433SetEnabled(m & WS_RADIO_433);
   saveRadio();
-  Serial.printf("Radio mode %s (saved)\n", wsRadioModeName(m));
+  Serial.printf("Radio mode %s (saved%s)\n", wsRadioModeName(m), WS_ENABLE_LINK ? "; the RF unit follows it" : "");
 #if !WS_ENABLE_433
-  if (m & WS_RADIO_433) Serial.println("Note: built without 433 MHz support (WS_ENABLE_433 0).");
+  if (!WS_ENABLE_LINK && (m & WS_RADIO_433)) Serial.println("Note: built without 433 MHz support (WS_ENABLE_433 0).");
 #endif
 }
 
@@ -1540,14 +1965,29 @@ void handleCommand(String line) {
   }
   else if (cmd == "filter") {
     rest.toLowerCase();
-    if (rest == "on")       { prefixFilter = true;  saveFilter(); Serial.println("TPMS filter ON (scan lists only recognised sensors)"); }
-    else if (rest == "off") { prefixFilter = false; saveFilter(); Serial.println("TPMS filter OFF (scan lists all BLE devices)"); }
+    const char* also = WS_ENABLE_LINK ? "; the RF unit follows it" : "";
+    if (rest == "on")       { prefixFilter = true;  saveFilter(); Serial.printf("TPMS filter ON (scan lists only recognised sensors%s)\n", also); }
+    else if (rest == "off") {
+      prefixFilter = false; saveFilter();
+      Serial.printf("TPMS filter OFF (scan lists all BLE devices%s)\n", also);
+      // Through the RF unit every phone and gadget in range crosses the link: only for finding a sensor
+      if (WS_ENABLE_LINK) Serial.println("Turn it back on (filter on) once the sensor is added: it keeps the link busy.");
+    }
     else Serial.printf("TPMS filter is %s. Usage: filter on|off\n", prefixFilter ? "ON" : "OFF");
   }
   else if (cmd == "limit")  limitCommand(rest);
   else if (cmd == "alarms") printAlarms();
   else if (cmd == "ack")    ackCommand(rest);
   else if (cmd == "repeater") repeaterCommand(rest);
+  else if (cmd == "rfunit") {
+    if (WS_ENABLE_LINK) {
+      printRfUnit();
+      if (rfUnitConnected()) remoteCommand(TXT_RFUNIT, "status");
+    }
+    else Serial.println("This build receives with its own radios (WS_ENABLE_LINK 0): no RF unit.");
+  }
+  else if (cmd == "rf")  remoteCommand(TXT_RFUNIT, rest);
+  else if (cmd == "rpt") remoteCommand(TXT_RPT, rest);
   else if (cmd == "save") { saveSensors(); Serial.println("Saved."); }
   else if (cmd == "clear") {
     portENTER_CRITICAL(&mux);
@@ -1595,6 +2035,8 @@ void guiPublish() {
     default:           g.status[0] = 0; break;   // off or not paired: nothing to report
   }
   if (!monitoring) { strlcpy(g.status, "Monitoring OFF", sizeof(g.status)); g.statusWarn = true; }
+  // Without the RF unit no tyre is read at all: that outranks everything else
+  if (WS_ENABLE_LINK && !rfUnitConnected()) { strlcpy(g.status, "RF unit not connected", sizeof(g.status)); g.statusWarn = true; }
 
   g.count = 0;
   for (size_t i = 0; i < sensors.size() && g.count < WS_GUI_MAX_TYRES; i++) {
@@ -1665,19 +2107,23 @@ void setup() {
   loadRepeater();
   loadLimits();
   loadRadio();
+  cmdCounter = (uint8_t)random(256);   // hardware RNG: a restart does not repeat the last command id
   bool haveScreen = guiBegin();   // touchscreen (false on boards without one)
   startEspNow();   // before BLE init; both radios share the 2.4 GHz front end
 
-  // BLE is set up even when switched off, so "radio ble|both" works without a reboot
-  BLEDevice::init("");
-  pScan = BLEDevice::getScan();
-  pScan->setAdvertisedDeviceCallbacks(new AdvCallbacks(), true);  // true = want duplicates (repeat adverts)
-  pScan->setActiveScan(false);   // passive is enough for adverts and uses less power
-  pScan->setInterval(BLE_SCAN_INTERVAL_MS);
-  pScan->setWindow(BLE_SCAN_WINDOW_MS);
-
-  rf433Begin(onLocalRf433, radioMode & WS_RADIO_433, rf433ActiveProfile());
-  Serial.printf("Radio mode %s\n", wsRadioModeName(radioMode));
+  if (WS_ENABLE_LINK) {
+    startLink();   // the RF unit receives; this board's BLE and CC1101 stay unused
+  } else {
+    // BLE is set up even when switched off, so "radio ble|both" works without a reboot
+    BLEDevice::init("");
+    pScan = BLEDevice::getScan();
+    pScan->setAdvertisedDeviceCallbacks(new AdvCallbacks(), true);  // true = want duplicates (repeat adverts)
+    pScan->setActiveScan(false);   // passive is enough for adverts and uses less power
+    pScan->setInterval(BLE_SCAN_INTERVAL_MS);
+    pScan->setWindow(BLE_SCAN_WINDOW_MS);
+    rf433Begin(onLocalRf433, radioMode & WS_RADIO_433, rf433ActiveProfile());
+  }
+  Serial.printf("Radio mode %s%s\n", wsRadioModeName(radioMode), WS_ENABLE_LINK ? " (on the RF unit)" : "");
 
   // With a screen this is a stand-alone display: start monitoring at power-up
   if (haveScreen && !sensors.empty()) {
@@ -1692,14 +2138,17 @@ void setup() {
 void loop() {
   pollSerial();
 
-  // Local scanning is independent of the repeater: in-car sensors are always read here.
-  // 433 MHz frames arrive in their own task and wait in the receive queue.
-  if (monitoring && (radioMode & WS_RADIO_BLE)) runScan(MONITOR_SCAN_SEC);   // blocking; serial is checked between windows
-  else                                          delay(10);
+  // Local scanning is independent of the repeater: in-car sensors are always read here (or by
+  // the RF unit). 433 MHz frames and RF unit packets arrive in their own tasks and wait in the
+  // receive queue.
+  if (monitoring && pScan && (radioMode & WS_RADIO_BLE)) runScan(MONITOR_SCAN_SEC);   // blocking; serial is checked between windows
+  else                                                   delay(10);
 
-  serviceRx();                // local 433 frames and repeater packets -> sensors
+  serviceRx();                // local 433 frames, RF unit and repeater packets -> sensors
   processFresh(monitoring);   // decode new data from any source (prints only while monitoring)
   serviceRepeater();
+  serviceRfUnit();
+  serviceRemoteText();   // messages the RF unit / repeater printed by themselves
   serviceAlarms();   // sensor-lost detection and 60 s reminders
   guiService();      // touchscreen snapshot + touch commands
 }

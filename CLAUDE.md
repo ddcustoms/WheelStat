@@ -6,16 +6,17 @@ DIY tyre-pressure monitor for a 4WD plus caravan (10 tyres: 4 + 4 + a spare each
 
 - `wheelstat_scanner/` - display unit (target: Waveshare ESP32-S3-Touch-LCD-5; developed so far on a plain ESP32). Listens on BLE and/or 433 MHz (CC1101), decodes, runs alarms, takes serial commands, listens to the repeater over ESP-NOW. A touchscreen UI (LVGL) comes later.
 - `wheelstat_repeater/` - caravan unit (plain ESP32 or ESP32-C3 with external antenna). Listens on BLE and/or 433 MHz (CC1101), forwards raw sensor payloads over ESP-NOW, sends a heartbeat every 5 s.
+- `wheelstat_rfunit/` - the display unit's own receiver (2026-12-03): a separate ESP32 (plain ESP32 for now; a small board with an external antenna, e.g. XIAO ESP32-C3, later) with BLE + CC1101, wired to the Waveshare's onboard RS485. Needed because the Waveshare board has no free GPIOs for a CC1101 (its DI0/DI1/DO0/DO1 terminals are opto-isolated); it also keeps BLE off the S3 so its radio serves Wi-Fi and ESP-NOW. Same scanning code as the repeater (`wheelstat_relay.h`), different transport (`wheelstat_link.h`).
 - Web UI variant of the display unit: git branch `main-wh`. There, `wheelstat_scanner/` also has `wheelstat_web.h` (Wi-Fi AP + web page) and `wheelstat_load.h` (load monitor), and the sketch prints through `Con` instead of `Serial`. Merge `main` into `main-wh` after changing shared code on `main`.
 - `wheelstat_emulator/` - fake BLE TPMS sensor (ac:15:85 MAC, sweeps pressure and temperature over a 3 minute cycle) for testing the other two.
-- Shared headers are copied into each sketch folder that needs them, so keep the copies identical: `wheelstat_filter.h`, `wheelstat_proto.h` and `wheelstat_433.h` (scanner + repeater). `wheelstat_decoders.h` is scanner only.
+- Shared headers are copied into each sketch folder that needs them, so keep the copies identical: `wheelstat_filter.h`, `wheelstat_proto.h` and `wheelstat_433.h` (scanner + repeater + rfunit), `wheelstat_relay.h` (repeater + rfunit), `wheelstat_link.h` (scanner + rfunit). `wheelstat_decoders.h` is scanner only.
 - Compile check without the IDE: `arduino-cli` ships with the Arduino IDE at `C:\Program Files\Arduino IDE\resources\app\lib\backend\resources\arduino-cli.exe`; use `--config-file %USERPROFILE%\.arduinoIDE\arduino-cli.yaml --fqbn esp32:esp32:esp32:PartitionScheme=huge_app` (BLE + Wi-Fi is ~1.6 MB, too big for the default partition; same in the IDE: Tools > Partition Scheme > Huge APP) and a `--build-path` outside the project. Add `--build-property "compiler.cpp.extra_flags=-DWS_ENABLE_433=0"` to build without RadioLib. The first build takes 10+ minutes. There is no host C++ compiler.
 - Git: https://github.com/ddcustoms/WheelStat (private, GPL-3.0). Working copy: `C:\Users\Rober\OneDrive\Documents\GitHub\WheelStat` (since 2026-12-02; `Documents\Projects\WheelStat\r3` is the older pre-git folder). `git` is not on PATH: use GitHub Desktop's bundled git, `%LOCALAPPDATA%\GitHubDesktop\app-<version>\resources\app\git\cmd\git.exe` (the version folder changes when Desktop updates). Pushes authenticate through the GitHub CLI (`C:\Program Files\GitHub CLI\gh.exe`, signed in as ddcustoms), registered as the github.com credential helper in the global git config. Ask before pushing.
 
 ## Design rules to keep
 
-- Repeater forwards RAW payloads; all decoding, alarms and UI live on the display unit.
-- Local scanning never depends on the repeater: in-car sensors are always read directly. Repeater data only updates a sensor if newer than what the display unit already has.
+- Repeater and RF unit forward RAW payloads; all decoding, alarms and UI live on the display unit.
+- Local scanning never depends on the repeater: in-car sensors are always read directly (by the RF unit when `WS_ENABLE_LINK` is 1, which counts as LOCAL). Repeater data only updates a sensor if newer than what the display unit already has.
 - BLE callbacks (and ESP-NOW / radio callbacks) must stay short: copy data under `portENTER_CRITICAL(&mux)` and decode in `loop()`.
 - Sensors are identified by a key string: a lowercase MAC for BLE (`aa:bb:cc:dd:ee:ff`); 433 MHz sensors use `433:<profile index>:<id hex>`. The profile index is in saved keys and in `WsRf433Pkt`, so `RF433_PROFILES` is append-only and must match on both units. `TpmsFamily` values are saved as numbers: append only (before `FAM_COUNT`).
 - Decoders are per sensor family (`decodeTPMS(family, bytes, len, out)` in `wheelstat_decoders.h`). The SYTPMS/"BR" family (ac:15:85) is implemented and verified by the user. Sysgration/TP630 (80..87:ea:ca) is implemented from a byte table the user supplied (2026-12-02), cross-checked with the Theengs Decoder, but not yet verified on a real sensor. LyTPMS (`FAM_LYTPMS`, company ID 0x00AC) is implemented from community docs (julianjc84/TPMS PROTOCOL.md, bkbilly/tpms_ble); the user checked one frame against a gauge. The other families are stubs that return false. Do not invent byte layouts for them.
@@ -87,7 +88,25 @@ Done:
   - Setup (adding, naming, `assign`, `pos`) is still serial-only.
   - Not run on hardware yet. Things to check: colours and contrast, touch, screen drift with BLE/ESP-NOW busy (bounce buffer `width*10` from the board config; LVGL anti-tearing mode left at 0), and Serial over USB (the IDE's USB CDC On Boot setting).
 
+- RF unit over RS485 (2026-12-03, on `main-gui`):
+  - Waveshare 5B facts from its schematic (V1.2): one USB-C, the S3's native USB (GPIO19/20), so the IDE needs USB CDC On Boot: Enabled for Serial. RS485 is an SP3485 with automatic direction: RO -> GPIO43, DI <- GPIO44 (swapped vs UART0 defaults), terminals 485_A / 485_B, 120R switch SW2. CAN (TJA1051) is GPIO15/16. CH422G EXIO1 TP_RST, EXIO2 backlight, EXIO3 LCD_RST, EXIO4 SD_CS, EXIO0/EXIO5 = isolated inputs DI0/DI1 (there is no USB_SEL on this board).
+  - `wheelstat_link.h`: frames `A5 5A type len payload crc16` (CCITT-FALSE), 115200 baud, `Serial1`, pins per target (S3 43/44 no DE; classic ESP32 RX16 TX17 DE25; XIAO C3 D7/D6/D1). The display polls every 50 ms (`WsLinkPoll`: ack seq + its saved radio mode and 433 profile); the RF unit answers each poll with one DATA frame of `[len][packet]` entries (proto packets), repeated until acked. So nothing is lost on the wire, and the RF unit always follows the display's `radio` settings.
+  - Freshness over the link: packets are only queued while the display is polling; time spent in the queue or in a repeated frame is added to `ageMs`.
+  - Protocol v5: `WsHeartbeat.rfProfile`, `WS_ROLE_RFUNIT`. Repeater and display must both be rebuilt (v4 units ignore v5 packets).
+  - Repeater split (same behaviour): `wheelstat_relay.h` holds tables, callbacks, forwarding, heartbeat, `radio|status|verbose|help`; the sketch supplies `RELAY` (name, role, heartbeat interval, re-send on/off), `relaySend()` and `relayPrintLink()`. The RF unit has re-sends off (the link repeats frames itself) and a 1 s heartbeat.
+  - Display (`WS_ENABLE_LINK`, default 1 on ESP32-S3): no own BLE init and no CC1101; `startLink()` runs `linkTask`, which turns packets into `RxItem`s with `VIA_LOCAL` via `pktToRxItem()` (shared with the ESP-NOW handler). `rfunit` command, `radio` shows the RF unit, the GUI status shows "RF unit not connected".
+  - TPMS filter: `filter on|off` exists on the repeater and RF unit too (`relayFilter`, saved as `filter`; heartbeat flag `WS_FLAG_FILTER_OFF`). The display's `filter` setting travels in every poll (`WsLinkPoll.filter`), so `filter off` on the display makes the RF unit forward every BLE device, including ones without manufacturer data (sent with `len` 0: listed by `scan`, never decoded). Meant only for finding a sensor: it keeps the link busy.
+  - The RF unit has no console of its own in the product (only the RS485 link; its USB is for flashing and bench tests). Treat it as a dedicated module of the display.
+- Remote console + protocol v6 (2026-12-03, `main-gui`):
+  - v6: `WsSensorPkt.name[16]` (advertised BLE name, so `scan` shows names through the RF unit / repeater), `WS_PKT_TEXT` (`WsTextPkt`: cmdId, flags `WS_TEXT_END`, up to 100 chars) and `WS_PKT_CMD` (`WsCmdPkt`: cmdId + up to 120 chars). All three units must be rebuilt (v5 units ignore v6 packets).
+  - Display `rf <command>` runs any RF unit command (`radio`, `radio profile`, `filter`, `status`, `verbose`, `restart`, `help`): the command rides in every poll (`WsLinkPoll.cmdId` + text after the struct) until the answer's END text arrives. `rpt <command>` sends a `WsCmdPkt` by ESP-NOW unicast to the paired repeater (re-sent up to 3 times if nothing comes back); the repeater answers by unicast to the sender. `remoteCommand()` blocks until END or 4 s without output, draining the receive queue meanwhile. `radio` (no args) and `rfunit` on the display also fetch the RF unit's own `radio` / `status` output.
+  - Relay core (`wheelstat_relay.h`): `relayCon` (a `Print`) tees output to Serial and, during a remote command (`conTag`), to `WsTextPkt`s via `relaySend`, ending with an END packet. `RelayConfig.forwardLog`: the RF unit also sends what it prints by itself (shown on the display as `[RF unit] ...`); the repeater does not (it would be broadcast). Commands arrive through `relayQueueCommand()` (any task) and run in `loop()` (`relayServiceRemote`). Each cmdId runs once; the display starts its ids at a random value, and the RF unit forgets the last id when the display has been absent.
+  - Relay core also: tracking table 48 devices, a forward task (20 ms) instead of forwarding from `loop()`, filter off forwards devices without manufacturer data and keeps the last advertised name.
+  - RS485 termination: the Waveshare's automatic-direction circuit drives only the 0 bits and relies on bias resistors for 1s, so a 120R load may make 1s unreadable. Start with no termination (Waveshare SW2 off, no 120R on the module); `rfunit` shows bad-frame counts.
+
 Not verified yet:
+- Remote console (`rf` / `rpt`) and v6 names: compiled only; never run.
+- RF unit link: compiled only; never run. Unknown: whether the Waveshare auto-direction circuit works at 115200 with the MAX3485 module, and whether the module needs its 120R removed.
 - Nothing has run on hardware. User has RadioLib 8.0.0; 8.x uses `begin(ConfigFSK_t)` (Hz/bps integers) and `setIrqAction`, 6.x/7.x the float `begin()` and `setPacketReceivedAction` (switched on `RADIOLIB_VERSION_MAJOR` in `wheelstat_433.h`). Only the 8.x branch has been compiled.
 - LyTPMS decoder (`decodeLyTpms`) handles the sensors used with the "LYTPMS" app. Frames are 17 bytes and start with `ac 00`; the payload `p` follows.
   - Pressure: `p[1]` plus bit 8 in `p[6]`, times 0.03144 bar, gauge. The user checked it: `3f` read 1.98 bar against a 2.0 bar gauge.
@@ -100,7 +119,9 @@ Not verified yet:
 
 ## Next steps
 
-- Wire a CC1101 and check `radio` reports "listening".
+- Flash the RF unit (plain ESP32 + MAX3485), wire A/B/GND to the Waveshare, check `rfunit` shows CONNECTED with no bad frames and that `rf status` prints the RF unit's report on the display.
+- Reflash the repeater (v6) and check `rpt status` from the display.
+- Wire a CC1101 to the RF unit and check `radio` there reports "listening".
 - Identify the 433 sensor (SDR + rtl_433), set its profile, write the decoder.
 
 ## Conventions

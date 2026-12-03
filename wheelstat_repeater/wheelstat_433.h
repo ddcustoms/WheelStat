@@ -4,7 +4,8 @@
 #include "wheelstat_proto.h"
 
 // WheelStat 433 MHz receiver (CC1101 via RadioLib), shared by the display unit
-// (wheelstat_scanner) and the repeater (wheelstat_repeater). Keep both copies identical.
+// (wheelstat_scanner), the repeater (wheelstat_repeater) and the RF unit (wheelstat_rfunit).
+// Keep all copies identical.
 //
 // The CC1101 is driven from its own FreeRTOS task because the BLE scan blocks loop()
 // for seconds at a time. The task calls back once per received frame; the callback runs
