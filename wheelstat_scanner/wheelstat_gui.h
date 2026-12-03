@@ -29,6 +29,8 @@
 #define WS_GUI_CMDQ       12
 #define WS_LOG_LEN        40
 #define WS_GUI_POS_CENTER 10   // first centre position (bikes), same as POS_CENTER in the sketch (checked there)
+#define WS_WEB_SSID       "WheelStat"   // the web page's Wi-Fi network (wheelstat_web.h)
+#define WS_WEB_PASS_MAX   60            // "web pass <password>" must fit WS_GUI_CMD_LEN (WPA2 allows 63)
 
 // Vehicle set-ups. Saved in flash as a number: append only.
 enum GuiVehType : uint8_t { VT_NONE = 0, VT_BIKE = 1, VT_CAR = 2, VT_CAR_TRAILER = 3 };
@@ -100,6 +102,12 @@ struct GuiSnapshot {
   float    lim[7];              // alarm limits, NAN = off (order: GUI_LIMIT_WORD)
   float    limDef[7];           // their defaults
   uint32_t uptimeS;
+
+  // Web page (Wi-Fi access point on this unit, network WS_WEB_SSID)
+  bool     webAvail;           // built in (WS_ENABLE_WEB)
+  bool     webOn;               // access point up
+  uint8_t  webClients;          // phones connected
+  char     webPass[64];         // shown on the touchscreen only, never sent to the page
 
   // RF unit (builds that receive through it)
   bool     link;

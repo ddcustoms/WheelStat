@@ -643,7 +643,7 @@ static void wzUpdate(bool fresh) {
 // ------------------------------------------------------------------
 // Menu
 // ------------------------------------------------------------------
-enum { H_MON, H_RADIO, H_FILTER, H_RPTMODE, H_RPTRADIO, H_RPTFILTER, H_COUNT };
+enum { H_MON, H_RADIO, H_FILTER, H_RPTMODE, H_RPTRADIO, H_RPTFILTER, H_WEB, H_COUNT };
 
 static lv_obj_t* mnOverlay = nullptr;
 static lv_obj_t* mnTabs;
@@ -652,7 +652,15 @@ static uint32_t  mnHold[H_COUNT] = {0};
 static lv_obj_t* mnMonSw;
 static lv_obj_t* mnVehSub;
 static lv_obj_t* mnSensSub;
+static lv_obj_t* mnWebRow;
+static lv_obj_t* mnWebSub;
+static lv_obj_t* mnWebSw;
+static lv_obj_t* mnWebPassBtn;
 static lv_obj_t* mnAboutSub;
+// Wi-Fi password dialog
+static lv_obj_t* pwOverlay = nullptr;
+static lv_obj_t* pwText;
+static lv_obj_t* pwMsg;
 // RF unit tab
 static lv_obj_t* mnRfSub;
 static lv_obj_t* mnRadioSeg;
@@ -719,6 +727,83 @@ static void mnClearClicked(lv_event_t* e) {
   (void)e;
   uiConfirm("Remove ALL sensors?\nEvery tyre has to be scanned and placed again.", "Remove all", "clear");
 }
+// Web page on/off. Turning it off while phones are connected asks first (they lose the page).
+static void mnWebChanged(lv_event_t* e) {
+  if (uiSwitchOn(e)) {
+    guiSendCommand("web on");
+    mnHold[H_WEB] = millis() + GUI_HOLD_MS;
+  } else if (guiView.webClients) {
+    uiConfirm("Turn the web page off?\nPhones connected to the WheelStat Wi-Fi lose the page.", "Turn off", "web off");
+    // no hold: the switch shows "on" again until the box is answered
+  } else {
+    guiSendCommand("web off");
+    mnHold[H_WEB] = millis() + GUI_HOLD_MS;
+  }
+}
+
+// Password dialog: a text field and LVGL's on-screen keyboard
+static void pwClose() { uiShow(pwOverlay, false); }
+static void pwSave() {
+  const char* p = lv_textarea_get_text(pwText);
+  size_t n = strlen(p);
+  bool ok = n >= 8 && n <= WS_WEB_PASS_MAX;
+  for (size_t i = 0; ok && i < n; i++) if (p[i] <= ' ' || p[i] > '~') ok = false;
+  if (!ok) {
+    uiSetText(pwMsg, "8 to 60 characters, no spaces. Try again.");
+    lv_obj_set_style_text_color(pwMsg, lv_color_hex(GUI_COL_ALARM), 0);
+    return;
+  }
+  guiSendf("web pass %s", p);
+  pwClose();
+  uiToastShow("Wi-Fi password changed - phones must join again");
+}
+static void pwKeyboardEvent(lv_event_t* e) {
+  lv_event_code_t c = lv_event_get_code(e);
+  if (c == LV_EVENT_READY) pwSave();          // the keyboard's tick key
+  else if (c == LV_EVENT_CANCEL) pwClose();   // its keyboard-hide key
+}
+static void pwCancelClicked(lv_event_t* e) { (void)e; pwClose(); }
+static void pwSaveClicked(lv_event_t* e) { (void)e; pwSave(); }
+
+static void mnWebPassClicked(lv_event_t* e) {
+  (void)e;
+  if (!pwOverlay) {
+    pwOverlay = uiBox(lv_layer_top());
+    lv_obj_set_size(pwOverlay, GUI_W, GUI_H);
+    lv_obj_set_style_bg_color(pwOverlay, lv_color_hex(GUI_COL_BG), 0);
+    lv_obj_set_style_bg_opa(pwOverlay, LV_OPA_COVER, 0);
+    lv_obj_add_flag(pwOverlay, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_t* t = uiLabel(pwOverlay, &lv_font_montserrat_28, GUI_COL_TEXT);
+    lv_label_set_text(t, "New Wi-Fi password for the web page");
+    lv_obj_set_pos(t, 20, 16);
+    pwText = lv_textarea_create(pwOverlay);
+    lv_textarea_set_one_line(pwText, true);
+    lv_textarea_set_max_length(pwText, WS_WEB_PASS_MAX);
+    lv_obj_set_style_text_font(pwText, &lv_font_montserrat_28, 0);
+    lv_obj_set_size(pwText, 640, 64);
+    lv_obj_set_pos(pwText, 20, 64);
+    lv_obj_add_state(pwText, LV_STATE_FOCUSED);   // shows the cursor
+    pwMsg = uiLabel(pwOverlay, &lv_font_montserrat_20, GUI_COL_DIM);
+    lv_obj_set_pos(pwMsg, 20, 140);
+    lv_obj_t* b = uiButton(pwOverlay, "Cancel", 150, 64, pwCancelClicked);
+    lv_obj_set_pos(b, 680, 64);
+    b = uiButton(pwOverlay, "Save", 150, 64, pwSaveClicked);
+    lv_obj_set_style_bg_color(b, lv_color_hex(GUI_COL_ON), 0);
+    lv_obj_set_pos(b, 846, 64);
+    lv_obj_t* kb = lv_keyboard_create(pwOverlay);
+    lv_obj_set_size(kb, GUI_W, GUI_H - 180);
+    lv_obj_align(kb, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_obj_set_style_text_font(kb, &lv_font_montserrat_24, 0);
+    lv_keyboard_set_textarea(kb, pwText);
+    lv_obj_add_event_cb(kb, pwKeyboardEvent, LV_EVENT_ALL, nullptr);
+  }
+  lv_textarea_set_text(pwText, "");
+  uiSetText(pwMsg, "8 to 60 characters, no spaces. Every phone has to join again with the new password.");
+  lv_obj_set_style_text_color(pwMsg, lv_color_hex(GUI_COL_DIM), 0);
+  uiShow(pwOverlay, true);
+  lv_obj_move_foreground(pwOverlay);
+}
+
 static void mnLogClearClicked(lv_event_t* e) {
   (void)e;
   uiConfirm("Clear the alarm log?", "Clear", "log clear");
@@ -806,6 +891,9 @@ static void mnCreate() {
   r = uiRow(p, "Sensors", "", &mnSensSub);
   lv_obj_t* b = uiButton(r, LV_SYMBOL_TRASH " Remove all", 220, 60, mnClearClicked);
   lv_obj_set_style_bg_color(b, lv_color_hex(GUI_COL_ALARM), 0);
+  mnWebRow = uiRow(p, "Web page (Wi-Fi)", "", &mnWebSub);
+  mnWebPassBtn = uiButton(mnWebRow, "Password", 190, 60, mnWebPassClicked);
+  mnWebSw = uiSwitch(mnWebRow, mnWebChanged);
   uiRow(p, "About", "", &mnAboutSub);
 
   // RF unit
@@ -929,6 +1017,16 @@ static void mnRefresh(uint32_t now) {
   snprintf(buf, sizeof(buf), "%u tyre sensor%s monitored (max %u). Placed and named in the Sensors tab.",
            (unsigned)v.count, v.count == 1 ? "" : "s", (unsigned)WS_GUI_MAX_TYRES);
   uiSetText(mnSensSub, buf);
+  uiShow(mnWebRow, v.webAvail);
+  if (!uiHeld(mnHold[H_WEB], now)) uiSwitchSet(mnWebSw, v.webOn);
+  if (v.webOn)
+    snprintf(buf, sizeof(buf), "On. Join the Wi-Fi \"%s\" (password %s), then open http://192.168.4.1/ "
+             "in the browser. %u phone%s connected (max 2).", WS_WEB_SSID, v.webPass,
+             (unsigned)v.webClients, v.webClients == 1 ? "" : "s");
+  else
+    snprintf(buf, sizeof(buf), "Off. Turn on to see the tyres and change settings on a phone or tablet, "
+             "over this unit's own Wi-Fi \"%s\" (password %s).", WS_WEB_SSID, v.webPass);
+  uiSetText(mnWebSub, buf);
   uiSpan(up, sizeof(up), v.uptimeS * 1000);
   snprintf(buf, sizeof(buf), "Running for %s. %s", up,
            v.link ? "Tyres are received by the RF unit (RS485) and the repeater (ESP-NOW)."

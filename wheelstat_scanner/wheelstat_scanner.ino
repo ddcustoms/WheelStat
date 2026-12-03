@@ -86,7 +86,7 @@
 #include <esp_wifi.h>
 
 // All command and status output goes through Con. It always writes to Serial; while a command
-// from the web page's console runs (branch main-wh), it also keeps a copy for the page. Only the
+// from the web page's console runs, it also keeps a copy for the page. Only the
 // task that started the capture is copied, so prints from other tasks can't race the buffer.
 class Console : public Print {
  public:
@@ -107,16 +107,17 @@ class Console : public Print {
 };
 Console Con;
 
-// Web UI (branch main-wh): a Wi-Fi access point serving the same screens as the touchscreen,
-// built from the same snapshot and sending the same commands. It is built in when
-// wheelstat_web.h is in the sketch folder; on main it is not, and these stubs do nothing.
-#if __has_include("wheelstat_web.h")
+// Web page: a Wi-Fi access point on this unit serving the same screens as the touchscreen, built
+// from the same snapshot and sending the same commands. Switched on and off at run time with
+// "web on|off" or Menu > Display (saved; default on without a touchscreen, off with one).
+// Build with -DWS_ENABLE_WEB=0 to leave it out altogether.
+#ifndef WS_ENABLE_WEB
   #define WS_ENABLE_WEB 1
-  #include "wheelstat_web.h"
-#else
-  #define WS_ENABLE_WEB 0   // stubs further down (no function bodies up here: Arduino puts its
-                            // generated prototypes before the first one, ahead of the types)
 #endif
+#if WS_ENABLE_WEB
+  #include "wheelstat_web.h"
+#endif   // else stubs further down (no function bodies up here: Arduino puts its generated
+         // prototypes before the first one, ahead of the types)
 
 // ------------------------------------------------------------------
 // Config
@@ -1025,9 +1026,11 @@ void ingestRx(const RxItem& it) {
 }
 
 #if !WS_ENABLE_WEB
-// No web UI in this build (main): the hooks do nothing
-void webBegin() {}
+// Built without the web page (WS_ENABLE_WEB 0): the hooks do nothing
+void webBegin(bool) {}
 bool webRunning() { return false; }
+uint8_t webClientCount() { return 0; }
+const char* webPassword() { return ""; }
 void webService(String (*)(const String&)) {}
 void webSubmit(const GuiSnapshot&) {}
 void webSubmitLog(const GuiLog&) {}
@@ -2402,12 +2405,12 @@ void handleCommand(String line) {
     guiNote("All sensors removed");
   }
   else if (cmd == "help") printHelp();
-  else if (webHandleCommand(cmd, rest, Con)) {}   // web / load (main-wh)
+  else if (webHandleCommand(cmd, rest, Con)) {}   // web / load
   else Con.println("Unknown command. Type 'help'.");
 }
 
 // A command typed in the web page's console: run it like a serial command and hand back what it
-// printed (main-wh; called from loop() by webService)
+// printed (called from loop() by webService)
 String webRunCommand(const String& line) {
   String out;
   Con.captureTask = xTaskGetCurrentTaskHandle();
@@ -2499,6 +2502,12 @@ void guiPublish() {
   const float cur[7] = { lim.highPsi, lim.lowPsi, lim.lossPsiMin, lim.highTempC, lim.lowBattV, lim.lowRssiDbm, lim.lostSec };
   const float dv[7]  = { def.highPsi, def.lowPsi, def.lossPsiMin, def.highTempC, def.lowBattV, def.lowRssiDbm, def.lostSec };
   for (int i = 0; i < 7; i++) { g.lim[i] = cur[i]; g.limDef[i] = dv[i]; }
+
+  // Web page (Menu > Display shows it so a passenger can join)
+  g.webAvail   = WS_ENABLE_WEB;
+  g.webOn      = webRunning();
+  g.webClients = webClientCount();
+  strlcpy(g.webPass, webPassword(), sizeof(g.webPass));
 
   // RF unit
   RfUnitInfo r;
@@ -2635,7 +2644,7 @@ void guiPublish() {
   }
   guiSubmit(g);
   if (alarmLog.seq != logSubmitted && guiSubmitLog(alarmLog)) logSubmitted = alarmLog.seq;
-  webSubmit(g);                      // the web page gets the same data (main-wh)
+  webSubmit(g);                      // the web page gets the same data
   webSubmitLog(alarmLog);            // copied only when it changed
 }
 
@@ -2692,7 +2701,7 @@ void setup() {
   Con.printf("Radio mode %s%s\n", wsRadioModeName(radioMode), WS_ENABLE_LINK ? " (on the RF unit)" : "");
 
   // With a screen this is a stand-alone display: start monitoring at power-up
-  webBegin();   // Wi-Fi access point + web page, if switched on (main-wh)
+  webBegin(!haveScreen);   // Wi-Fi access point + web page if switched on (default: on only without a touchscreen)
 
   // With a screen (or the web page) this is a stand-alone display: start monitoring at power-up
   if ((haveScreen || webRunning()) && !sensors.empty()) {
@@ -2721,7 +2730,7 @@ void loop() {
   serviceRemoteText();   // messages the RF unit / repeater printed by themselves
   serviceAlarms();   // sensor-lost detection and 60 s reminders
   guiService();      // touchscreen / web snapshot + their commands
-  webService(webRunCommand);   // web console commands, load monitor (main-wh)
+  webService(webRunCommand);   // web console commands, load monitor
 }
 
 /*

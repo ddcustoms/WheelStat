@@ -43,6 +43,7 @@ WheelStat reads Bluetooth (BLE) and 433 MHz tyre-pressure sensors and shows ever
   - an overhead view of the vehicles, with one tile per tyre showing its pressure and temperature;
   - a close-up pop-up for each tyre;
   - a menu for every setting.
+- **Web page on a phone or tablet**, switched on from the touchscreen or the serial console. The display unit runs its own Wi-Fi network and shows the same screens and settings in the browser. It also works on a plain ESP32 without a screen. See [Web page](docs/web.md).
 - **Alarms**:
   - high pressure, low pressure and fast pressure loss (psi per minute);
   - high temperature, low battery and weak signal;
@@ -78,7 +79,7 @@ flowchart LR
 
 | Unit | Sketch | Job |
 |---|---|---|
-| **Display unit** | [`wheelstat_scanner`](wheelstat_scanner) | Decodes all sensor data, runs the alarms, draws the touchscreen and holds every setting. |
+| **Display unit** | [`wheelstat_scanner`](wheelstat_scanner) | Decodes all sensor data, runs the alarms, draws the touchscreen, hosts the web page and holds every setting. |
 | **RF unit** | [`wheelstat_rfunit`](wheelstat_rfunit) | The display's own radio receiver, wired to it over RS485. It listens for the car's sensors and passes the raw data on. |
 | **Repeater** | [`wheelstat_repeater`](wheelstat_repeater) | Sits in the caravan, listens for the caravan's sensors, and forwards the raw data to the display unit over ESP-NOW. |
 | **Emulator** | [`wheelstat_emulator`](wheelstat_emulator) | A fake BLE tyre sensor for testing (optional). |
@@ -124,7 +125,7 @@ The [Operating guide](docs/operation.md) covers daily use, alarms, the menus and
 | [Known TPMS sensors](docs/sensors.md) | Which sensors work and how they are recognised; how to help add a new one |
 | [Operating guide](docs/operation.md) | Setup wizard, screens, alarms, menus, repeater, alarm log, serial commands |
 | [Troubleshooting](docs/troubleshooting.md) | Common problems and how to diagnose them |
-| [Web variant](docs/web.md) | The `main-wh` branch: the display and settings on a phone or tablet over the unit's own Wi-Fi |
+| [Web page](docs/web.md) | The display and settings on a phone or tablet over the display unit's own Wi-Fi |
 | [Contributing](CONTRIBUTING.md) | How to report problems and add sensor support |
 
 ## Project status
@@ -140,6 +141,7 @@ WheelStat is in **beta**. What works today:
 | LyTPMS BLE sensors | Supported; pressure checked against a gauge |
 | Sysgration / TP630 BLE sensors | Decoder written, not yet verified on a real sensor |
 | Touchscreen: tyre view, alarm pop-ups, menus, setup wizard, wheel picture, alarm log | Working on hardware (Waveshare 5B) |
+| Web page on a phone or tablet | Written and tested in a browser; not yet tested on hardware |
 | 433 MHz sensors | Receiver works and shows raw frames; no sensor decoder yet |
 | Dedicated power supply | In development |
 
@@ -147,8 +149,8 @@ Branches:
 
 | Branch | Contents |
 |---|---|
-| `main` | The current version: touchscreen display, RF unit over RS485, and everything described here |
-| `main-wh` | Web variant: `main` plus the display and all settings in a phone or tablet browser over the unit's own Wi-Fi, alongside the touchscreen or on a plain ESP32 without one. See [Web variant](docs/web.md) |
+| `main` | The current version: touchscreen display, web page, RF unit over RS485, and everything described here |
+| `main-wh` | Where the web page was developed; now merged into `main` |
 | `main-gui` | Where the touchscreen version was developed; now merged into `main` |
 
 ## Repository layout

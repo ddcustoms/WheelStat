@@ -10,10 +10,12 @@
 #include "wheelstat_load.h"
 #include "wheelstat_web_page.h"
 
-// WheelStat web UI (branch main-wh only; the sketch builds it in when this file is present).
+// WheelStat web UI (built in unless the sketch is compiled with WS_ENABLE_WEB 0).
 //
 // The display unit runs its own Wi-Fi access point (WPA2) on the ESP-NOW channel, so the repeater
-// link keeps working. A phone or tablet joins "WheelStat" and opens http://192.168.4.1/. The page
+// link keeps working. The RF unit has nothing to do with it: it only receives and forwards.
+// Switched on and off with "web on|off" or the touchscreen's Menu > Display (saved in flash; when
+// never set, on for a unit without a touchscreen and off for one with). A phone or tablet joins "WheelStat" and opens http://192.168.4.1/. The page
 // (wheelstat_web_page.h) is a copy of the touchscreen UI: same tyre view, alarm pop-ups, menus,
 // scan, wheel picture, setup wizard and alarm log. It works with or without a touchscreen fitted.
 //
@@ -31,8 +33,8 @@
 //
 // Endpoints: GET /  GET /api/s (snapshot)  GET /api/log  GET /api/load  POST /api/q  POST /api/cmd
 
-static const char*    WEB_SSID            = "WheelStat";    // Wi-Fi network name
-static const char*    WEB_DEFAULT_PASS    = "tpms1234";     // WPA2 needs 8-63 characters
+static const char*    WEB_SSID            = WS_WEB_SSID;    // Wi-Fi network name
+static const char*    WEB_DEFAULT_PASS    = "tpms1234";     // WPA2 needs at least 8 characters
 static const uint8_t  WEB_MAX_CLIENTS     = 2;
 static const uint32_t WEB_CMD_TIMEOUT_MS  = 70000;          // "scan 60" from the console still fits
 static const size_t   WEB_CMD_MAX         = 120;
@@ -72,15 +74,15 @@ static uint8_t           webQHead = 0, webQCount = 0;
 // Settings
 // ------------------------------------------------------------------
 inline bool webPassValid(const String& p) {
-  if (p.length() < 8 || p.length() > 63) return false;
+  if (p.length() < 8 || p.length() > WS_WEB_PASS_MAX) return false;   // WPA2: 8-63; 60 so taps can send it
   for (size_t i = 0; i < p.length(); i++) if (p[i] <= ' ' || p[i] > '~') return false;   // printable, no spaces
   return true;
 }
 
-inline void webLoadSettings() {
+inline void webLoadSettings(bool defaultOn) {
   Preferences pr;
   pr.begin("wheelstat", true);
-  webEnabled = pr.getBool("web", true);       // on by default: the page is this variant's display
+  webEnabled = pr.getBool("web", defaultOn);   // never set: on only when there is no touchscreen
   webPass    = pr.getString("webpass", WEB_DEFAULT_PASS);
   pr.end();
   if (!webPassValid(webPass)) webPass = WEB_DEFAULT_PASS;
@@ -389,6 +391,8 @@ inline void webStop() {
 }
 
 inline bool webRunning() { return webApUp; }
+inline uint8_t webClientCount() { return webApUp ? webClients : 0; }
+inline const char* webPassword() { return webPass.c_str(); }   // loop() only (webPass changes there)
 
 inline void webPrintStatus(Print& out) {
   out.printf("Web page      : %s (saved setting: %s)\n", webApUp ? "ON" : "OFF", webEnabled ? "on" : "off");
@@ -398,14 +402,14 @@ inline void webPrintStatus(Print& out) {
                (unsigned)WiFi.softAPgetStationNum(), (unsigned)WEB_MAX_CLIENTS);
 }
 
-// From setup(), after ESP-NOW and the radios
-inline void webBegin() {
+// From setup(), after ESP-NOW and the radios. defaultOn: used when "web on|off" was never saved.
+inline void webBegin(bool defaultOn) {
   webMtx     = xSemaphoreCreateMutex();
   webDone    = xSemaphoreCreateBinary();
   webSnapMtx = xSemaphoreCreateMutex();
   memset(&webShared, 0, sizeof(webShared));
   memset(&webLogShared, 0, sizeof(webLogShared));
-  webLoadSettings();
+  webLoadSettings(defaultOn);
   loadBegin();
   loadWatchTask(LOAD_TASK_LOOP, xTaskGetCurrentTaskHandle());   // setup() runs in the loop task
 #if WS_ENABLE_433
@@ -501,7 +505,7 @@ inline void webCommand(String rest, Print& out) {
     webStop();
     out.println("Web page OFF (saved). 'web on' starts it again.");
   } else if (sub == "pass") {
-    if (!webPassValid(rest)) { out.println("WPA2 needs a password of 8-63 printable characters, no spaces."); return; }
+    if (!webPassValid(rest)) { out.println("The password must be 8-60 printable characters, no spaces."); return; }
     webPass = rest;
     webSaveSettings();
     if (webRunning()) { webStop(); webStart(); out.println("Password changed; phones must reconnect with the new one."); }

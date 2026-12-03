@@ -100,7 +100,7 @@ Tap **Menu** in the header. On/off settings are slide switches (green = on), and
 
 | Tab | Contents |
 |---|---|
-| **Display** | Monitoring on/off. Vehicle type, with **Setup wizard**. Number of sensors, with **Remove all** (asks first). About. |
+| **Display** | Monitoring on/off. Vehicle type, with **Setup wizard**. Number of sensors, with **Remove all** (asks first). **Web page (Wi-Fi)** on/off, with the network name, password and phones connected, and **Password** to change it (see [Web page](web.md)). About. |
 | **RF unit** | Connection status. Radios: **BLE / 433 MHz / Both**. TPMS filter on/off. **Scan**. |
 | **Repeater** | Status (name, signal, uptime, sensors it hears). Mode: **Off / Auto / On**. Pairing: **Search**, a list of repeaters in range with **Pair** buttons, and **Unpair**. The repeater's radios and its TPMS filter, which can only be changed while the repeater is paired and connected. |
 | **Sensors** | **Scan**, and the list of saved sensors. Tap a sensor to move it to another wheel or remove it. |
@@ -210,6 +210,11 @@ Monitoring output is prefixed with where the reading came from: `[LOCAL BLE]`, `
 | `ack status` | Acknowledge the flashing RF unit / repeater fault |
 | `limit [name] [value\|off]` | Show or set alarm limits; `limit default` resets them |
 | `log [clear]` | Show or clear the alarm log |
+| **Web page** | See [Web page](web.md) |
+| `web` | Show whether the web page is on, the Wi-Fi network and password, and the phones connected |
+| `web on\|off` | Start or stop the Wi-Fi network and web page (saved) |
+| `web pass <password>` | Set the Wi-Fi password (8 to 60 characters, no spaces; saved) |
+| `load [reset\|save]` | Show how busy the display unit is (CPU, memory, worst cases) |
 | **Radios** | |
 | `radio` | Show the radio mode and receiver status (also asks the RF unit) |
 | `radio ble\|433\|both` | Choose the radios the RF unit listens on (saved) |

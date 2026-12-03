@@ -1,5 +1,5 @@
 #pragma once
-// WheelStat web page (branch main-wh), served by wheelstat_web.h at http://192.168.4.1/.
+// WheelStat web page, served by wheelstat_web.h at http://192.168.4.1/ when "web on".
 //
 // One file with no external resources (a phone on the WheelStat network has no internet). It is a
 // copy of the touchscreen UI in wheelstat_gui.h / wheelstat_gui_menu.h: the same tyre view, alarm
@@ -544,10 +544,11 @@ function mnMake(){
   mn.mon=sw(r,on=>{send('monitor '+(on?'on':'off'));hold.mon=Date.now()+HOLD;});
   r=row(P[0],'Vehicle','');mn.veh=r.s;B('Setup wizard','',wzOpen,r);
   r=row(P[0],'Sensors','');mn.sens=r.s;B('Remove all','red',()=>confirmBox('Remove ALL sensors?\nEvery tyre has to be scanned and placed again.','Remove all','clear'),r);
-  r=row(P[0],'Wi-Fi','');mn.wifi=r.s;
-  B('Change password','',()=>{const p=prompt('New Wi-Fi password for WheelStat (8 to 63 characters).\nEvery phone has to reconnect with it.');
-    if(p==null)return;if(p.length<8||p.length>63||/[\s]/.test(p)){toast('The password needs 8 to 63 characters and no spaces.');return;}
-    confirmBox('Change the Wi-Fi password?\nThis page loses its connection; reconnect with the new password.','Change','web pass '+p);},r);
+  r=row(P[0],'Web page (Wi-Fi)','');mn.wifi=r.s;
+  B('Password','',()=>{const p=prompt('New Wi-Fi password for WheelStat (8 to 60 characters, no spaces).\nEvery phone has to join again with it.');
+    if(p==null)return;if(p.length<8||p.length>60||/[^\x21-\x7e]/.test(p)){toast('The password needs 8 to 60 characters and no spaces.');return;}
+    confirmBox('Change the Wi-Fi password?\nThis page loses its connection; join again with the new password.','Change','web pass '+p);},r);
+  B('Turn off','red',()=>confirmBox('Turn the web page off?\nThis page stops working. Turn it on again from the touchscreen (Menu > Display) or with the serial command web on.','Turn off','web off'),r);
   r=row(P[0],'Load','');mn.load=r.s;
   r=row(P[0],'About','');mn.about=r.s;
   // RF unit
@@ -624,7 +625,7 @@ function mnRefresh(){
   else{s=v.veh==2?'Car':'Car + trailer';if(v.veh==3)s+=', trailer with '+v.ax+' axle'+(v.ax>1?'s':'');s+=', '+(v.spr?'spare tyres with sensors':'no spare tyre sensors')+'.';}
   T(mn.veh,s);
   T(mn.sens,v.t.length+' tyre sensor'+(v.t.length==1?'':'s')+' monitored (max '+MAXT+'). Placed and named in the Sensors tab.');
-  T(mn.wifi,'Network "WheelStat", '+v.web.cl+' phone'+(v.web.cl==1?'':'s')+' connected (max 2). Address http://192.168.4.1/');
+  T(mn.wifi,'On. Network "WheelStat", '+v.web.cl+' phone'+(v.web.cl==1?'':'s')+' connected (max 2). Address http://192.168.4.1/');
   T(mn.about,'Running for '+span(v.up*1000)+'. '+(v.link?'Tyres are received by the RF unit (RS485) and the repeater (ESP-NOW).':'Tyres are received by this unit\'s own radios and the repeater (ESP-NOW).'));
   if(mnTab==0)loadFetch();
   // RF unit

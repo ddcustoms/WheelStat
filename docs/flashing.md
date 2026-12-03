@@ -121,6 +121,7 @@ Next, follow the [Operating guide](operation.md#first-start-the-setup-wizard) fo
 | Option | Where | Effect |
 |---|---|---|
 | `WS_ENABLE_433 0` | Uncomment `// #define WS_ENABLE_433 0` at the top of the sketch, or pass `-DWS_ENABLE_433=0` | Build without RadioLib: no 433 MHz support |
+| `WS_ENABLE_WEB 0` | `-DWS_ENABLE_WEB=0` | Display unit: build without the [web page](web.md) (it is built in by default and switched on or off at run time) |
 | `WS_ENABLE_GUI 0/1` | `-DWS_ENABLE_GUI=…` | Forces the touchscreen off or on. The default is on only for the ESP32-S3. |
 | `WS_ENABLE_LINK 0/1` | `-DWS_ENABLE_LINK=…` | Display unit: 1 = receive through the RF unit over RS485 (the default on the ESP32-S3), 0 = use the board's own radios |
 | `WS_LINK_RX/TX/DE` | Before `#include "wheelstat_link.h"` | Override the RS485 pins |
