@@ -148,7 +148,7 @@ static void webJsonTyre(WebJson& j, const GuiTyre& t) {
   j.raw("{\"i\":"); j.u(t.idx);
   j.ku("v", t.vehicle);   j.ku("p", t.pos);
   j.ku("al", t.alarms);   j.ku("ak", t.acked);
-  j.kb("sn", t.seen);     j.kb("dc", t.decoded);
+  j.kb("sn", t.seen);     j.kb("dc", t.decoded);   j.kb("pk", t.parked);
   j.ks("k", t.key);       j.ks("lb", t.label);   j.ks("ti", t.title);
   j.ks("via", t.via);     j.ks("fam", t.family);
   j.ku("ls", t.lastSeenMs);
@@ -185,6 +185,7 @@ static void webHandleStatus() {
   // Settings
   j.ku("radio", s.radioMode); j.kb("filt", s.filterOn); j.ku("veh", s.vehType);
   j.ku("ax", s.trailerAxles); j.kb("spr", s.spares);   j.ku("wiz", s.wizardReq);
+  j.kb("tr", s.trailerOn);
   j.key("lim");    j.put('['); for (int i = 0; i < 7; i++) { if (i) j.put(','); j.f(s.lim[i], 2); }    j.put(']');
   j.key("limDef"); j.put('['); for (int i = 0; i < 7; i++) { if (i) j.put(','); j.f(s.limDef[i], 2); } j.put(']');
   j.ku("up", s.uptimeS);

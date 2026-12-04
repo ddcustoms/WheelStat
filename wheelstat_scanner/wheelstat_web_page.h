@@ -34,11 +34,12 @@ body{background:var(--bg);color:#000;font:16px -apple-system,BlinkMacSystemFont,
 .btn:disabled{opacity:.35;cursor:default}
 .sp{flex:1}
 #pager{display:flex;align-items:center;gap:8px;font-size:18px;white-space:nowrap}
+#trl{display:flex;align-items:center;gap:8px;font-size:18px;white-space:nowrap;flex:none}
 #stat{flex:0 1 330px;min-width:0;height:44px;border-radius:8px;display:flex;align-items:center;justify-content:flex-end;padding:0 10px;font-size:17px;cursor:pointer;background:var(--hdr)}
 #stat span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #area{flex:1;position:relative;margin:8px;min-height:0}
 #tiles{position:absolute;inset:0}
-#empty{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;font-size:21px;padding:20px;line-height:1.5}
+#empty{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;font-size:21px;padding:20px;line-height:1.5;white-space:pre-line}
 .tile{position:absolute;background:#f4f4f4;border:2px solid #000;border-radius:14px;display:flex;flex-direction:column;align-items:center;justify-content:space-evenly;padding:4px 8px;cursor:pointer;overflow:hidden;text-align:center}
 .tile>div{max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .tile .psi{font-weight:600;line-height:1}
@@ -98,14 +99,14 @@ body{background:var(--bg);color:#000;font:16px -apple-system,BlinkMacSystemFont,
 .cons{font:14px ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap;background:#111;color:#e8e8e8;border-radius:8px;padding:10px;min-height:240px;max-height:60vh;overflow:auto;-webkit-user-select:text;user-select:text;margin:0}
 .inp{font:inherit;font-size:17px;padding:8px 10px;border-radius:8px;border:2px solid var(--btn);min-height:44px;flex:1 1 200px;min-width:0}
 .lim{font-size:21px;width:150px;text-align:center}
-@media (max-width:700px){.hdr h1{display:none}.btn{padding:0 12px;font-size:16px}#stat{font-size:14px}#bar{font-size:16px}
+@media (max-width:700px){.hdr h1{display:none}.btn{padding:0 12px;font-size:16px}#stat{font-size:14px}#bar{font-size:16px}#trl{font-size:15px;gap:6px}
 .banner .bn{font-size:28px}.pv .v{font-size:40px}.panel{padding:14px}.lim{width:110px;font-size:18px}}
 </style></head><body>
 <div id="app">
-<div class="hdr"><h1>WheelStat</h1><button class="btn" id="menuB">&#9881; Menu</button><div class="sp"></div>
+<div class="hdr"><h1>WheelStat</h1><button class="btn" id="menuB">&#9881; Menu</button><div id="trl" class="hide"><span>Trailer</span></div><div class="sp"></div>
 <div id="pager" class="hide"><button class="btn" id="prevB">&#8249;</button><span id="pgL"></span><button class="btn" id="nextB">&#8250;</button></div>
 <div class="sp"></div><div id="stat"><span id="statT">Connecting...</span></div></div>
-<div id="area"><div id="tiles"></div><div id="empty" class="hide">No tyres set up yet.<br><br>Tap &#9881; Menu &gt; RF unit &gt; Scan for sensors,<br>then tap a sensor in the list and the wheel it is on.</div></div>
+<div id="area"><div id="tiles"></div><div id="empty" class="hide"></div></div>
 <div id="bar"><span id="barT">Starting...</span></div>
 </div>
 <div id="toast" class="hide"></div>
@@ -159,9 +160,9 @@ function findT(k){return S.t.findIndex(t=>t.k==k);}
 
 // ---------------------------------------------------------------- tyre layout (as uiBuildColumns)
 let cols=[],pages=[],page=0,laySig='',tiles=[];
-function sig(){return S.veh+'|'+S.t.map(t=>t.v+','+t.p+','+t.k+','+t.lb).join(';');}
+function sig(){return S.veh+'|'+S.t.map(t=>t.v+','+t.p+','+t.pk+','+t.k+','+t.lb).join(';');}
 function buildCols(){
-  const placed=[];cols=[];
+  const placed=S.t.map(t=>t.pk?1:0);cols=[];   // trailer off: no tile
   const add=(g,top,bot,mid)=>cols.push({g,top,bot,mid});
   for(const g of [1,2,0]){
     if(g){
@@ -193,7 +194,10 @@ function buildPages(maxC){
 function render(){
   needRender=false;
   const box=$('tiles');box.textContent='';tiles=[];
-  if(!S.t.length){show($('empty'),true);show($('pager'),false);return;}
+  if(!S.t.length||!cols.length){
+    T($('empty'),S.t.length?'The trailer is off, so its tyres are not shown or checked.\n\nTurn it on with the Trailer switch at the top.'
+      :'No tyres set up yet.\n\nTap \u2699 Menu > RF unit > Scan for sensors,\nthen tap a sensor in the list and the wheel it is on.');
+    show($('empty'),true);show($('pager'),false);return;}
   show($('empty'),false);
   const W=$('area').clientWidth,H=$('area').clientHeight,por=H>W*1.1;
   const GAP=8,GGAP=24,LBL=28,RGAP=10;
@@ -260,7 +264,7 @@ addEventListener('resize',()=>{if(S)render();});
 let barI=-1,barBit=0;
 function barUpd(){
   let best=-1,bit=0,at=0,open=0,active=0;
-  S.t.forEach((t,i)=>{for(let b=0;b<8;b++)if(t.al&(1<<b))active++;
+  S.t.forEach((t,i)=>{if(t.pk)return;for(let b=0;b<8;b++)if(t.al&(1<<b))active++;
     const m=openAl(t);for(let b=0;b<8;b++){if(!(m&(1<<b)))continue;open++;if(best<0||((t.at[b]-at)|0)>0){best=i;bit=1<<b;at=t.at[b];}}});
   barI=best;barBit=bit;
   let s='',col='#000';
@@ -289,6 +293,17 @@ $('stat').onclick=()=>{
   if(statFlash()){send('ack status');statAckUntil=Date.now()+ACKWAIT;statUpd();return;}
   if(S.st.indexOf('RF unit')>=0)mnOpen(1);else if(S.st.indexOf('Repeater')>=0)mnOpen(2);else mnOpen(0);
 };
+
+// ---------------------------------------------------------------- trailer switch (car + trailer only)
+// On at once; off asks first, because it stops the trailer's alarms
+let trHold=0;
+const trSw=sw($('trl'),on=>{
+  if(on){send('trailer on');trHold=Date.now()+HOLD;return;}
+  trSw.checked=true;   // stays on until the box is answered
+  confirmBox('Trailer unhitched?\nIts tyres are kept but no longer shown or checked, and the repeater is not used, until you turn the trailer back on.',
+    'Turn off','trailer off',()=>{trHold=Date.now()+HOLD;trSw.checked=false;});
+});
+function trUpd(){show($('trl'),S.veh==3);if(!held(trHold))trSw.checked=!!S.tr;}
 
 // ---------------------------------------------------------------- stacking, toast, confirm
 let zTop=100;
@@ -457,15 +472,17 @@ function scTick(fresh){
 let wz=null,wzStep=0,wzType=3,wzAxles=2,wzRadio=1,wzRptRadio=1,wzSpares=true,wzRpt=false,wzLimits=true,wzSeen=null,wzRptBox=null,wzRptInfo=null,wzRptSig='';
 const WZN=4;
 function wzWord(t){return t==1?'bike':(t==2?'car':'car+trailer');}
+// The repeater is only used with a trailer: a car or bike set-up leaves its setting (and pairing) alone
+function wzUsesRpt(){return wzType==3&&wzRpt;}
 function wzApply(){
   if(wzType==3)send('vehicle '+wzWord(wzType)+' '+wzAxles+' '+(wzSpares?'spare':'nospare'));
   else send('vehicle '+wzWord(wzType)+' '+(wzSpares&&wzType!=1?'spare':'nospare'));
-  send('repeater '+(wzRpt?'auto':'off'));
+  if(wzType==3)send('repeater '+(wzRpt?'auto':'off'));
   send('radio '+RADIOW[(wzRadio-1)%3]);
   send('filter on');
   if(wzLimits)send('limit default');
   if(S.t.length)send('monitor on');
-  if(wzRpt&&S.rp)send('rpt radio '+RADIOW[(wzRptRadio-1)%3]);
+  if(wzUsesRpt()&&S.rp)send('rpt radio '+RADIOW[(wzRptRadio-1)%3]);
 }
 function wzClose(){if(wz)show(wz,false);wzRptBox=null;wzRptInfo=null;}
 function wzOpen(){
@@ -492,6 +509,7 @@ function wzBuild(){
     wzCard(cards,'Bike','2 tyres',1);wzCard(cards,'Car','4 tyres\n(+ spare)',2);wzCard(cards,'Car + trailer','caravan, camper,\nboat trailer',3);
     if(wzType==3)segSet(seg(row(b,'Trailer axles'),['1 axle','2 axles','3 axles'],k=>wzAxles=k+1),wzAxles-1);
     if(wzType!=1)sw(row(b,'Spare tyres have sensors'),on=>wzSpares=on).checked=wzSpares;}
+  else if(wzStep==1&&wzType!=3)wzHead('No repeater needed','The repeater is only used with a trailer, so it stays off for a car or a bike. If one is paired, the pairing is kept for when you set up a trailer.');
   else if(wzStep==1){wzHead('Is there a WheelStat repeater?','The repeater sits in the trailer and passes the trailer\'s tyres on to this display.');
     segSet(seg(row(b,'Repeater fitted'),['No','Yes'],k=>{wzRpt=k==1;wzBuild();}),wzRpt?1:0);
     if(wzRpt){const pr=row(b,'Pair it','');wzRptInfo=pr.s;
@@ -499,13 +517,13 @@ function wzBuild(){
       wzRptBox=E('div','tab',null,b);wzRptSig='';wzFresh();}}
   else if(wzStep==2){wzHead('Which radios do the sensors use?','BLE: most clip-on and internal Bluetooth sensors. 433 MHz: sensors that need the CC1101 receiver. Both listens on both (433 MHz needs a CC1101 fitted).');
     segSet(seg(row(b,S.link?'Car sensors (RF unit)':'Car sensors'),RADIO,k=>wzRadio=k+1),wzRadio-1);
-    if(wzRpt)segSet(seg(row(b,'Trailer sensors (repeater)',S.rp?null:'The repeater is set once it is paired (Menu > Repeater).'),RADIO,k=>wzRptRadio=k+1),wzRptRadio-1);}
+    if(wzUsesRpt())segSet(seg(row(b,'Trailer sensors (repeater)',S.rp?null:'The repeater is set once it is paired (Menu > Repeater).'),RADIO,k=>wzRptRadio=k+1),wzRptRadio-1);}
   else if(wzStep==3){wzHead('Ready to save');
     let s=wzType==1?'Bike':(wzType==2?'Car':'Car + trailer');
     if(wzType==3)s+=' (trailer with '+wzAxles+' axle'+(wzAxles>1?'s':'')+')';
     if(wzType!=1)s+=', '+(wzSpares?'spare tyres':'no spare tyres');
-    s+='\nRepeater: '+(wzRpt?(S.rp?'yes, paired':'yes (pair it later)'):'none')+'\nRadios: '+RADIO[(wzRadio-1)%3];
-    if(wzRpt)s+=' on the car, '+RADIO[(wzRptRadio-1)%3]+' on the repeater';
+    s+='\nRepeater: '+(wzType!=3?'not used (no trailer)':(wzRpt?(S.rp?'yes, paired':'yes (pair it later)'):'none'))+'\nRadios: '+RADIO[(wzRadio-1)%3];
+    if(wzUsesRpt())s+=' on the car, '+RADIO[(wzRptRadio-1)%3]+' on the repeater';
     s+='\nTPMS filter on, monitoring on once sensors are placed.';
     E('div','wzt',s,b);
     sw(row(b,'Reset the alarm limits to the defaults','45 psi high, 28 psi low, 3 psi/min loss, 70 C, low battery, -90 dBm, lost after 180 s.'),on=>wzLimits=on).checked=wzLimits;}
@@ -622,7 +640,8 @@ function mnRefresh(){
   // Display
   if(!held(hold.mon))mn.mon.checked=v.mon;
   if(v.veh==0)s='Not set up yet - run the setup wizard.';else if(v.veh==1)s='Bike (front and rear tyre).';
-  else{s=v.veh==2?'Car':'Car + trailer';if(v.veh==3)s+=', trailer with '+v.ax+' axle'+(v.ax>1?'s':'');s+=', '+(v.spr?'spare tyres with sensors':'no spare tyre sensors')+'.';}
+  else{s=v.veh==2?'Car':'Car + trailer';if(v.veh==3)s+=', trailer with '+v.ax+' axle'+(v.ax>1?'s':'');s+=', '+(v.spr?'spare tyres with sensors':'no spare tyre sensors')+'.';
+    if(v.veh==3)s+='\nTrailer '+(v.tr?'on':'OFF: its tyres are not shown or checked')+' (the Trailer switch at the top of the main screen).';}
   T(mn.veh,s);
   T(mn.sens,v.t.length+' tyre sensor'+(v.t.length==1?'':'s')+' monitored (max '+MAXT+'). Placed and named in the Sensors tab.');
   T(mn.wifi,'On. Network "WheelStat", '+v.web.cl+' phone'+(v.web.cl==1?'':'s')+' connected (max 2). Address http://192.168.4.1/');
@@ -639,7 +658,8 @@ function mnRefresh(){
   if(!held(hold.filt))mn.filt.checked=v.filt;
   // Repeater
   const nm=v.rn||'repeater';
-  if(v.rs==0)s='Not used (Off): car only.';else if(v.rs==1)s='No repeater paired. Tap Search, then Pair.';
+  if(v.rs==0)s=v.rm==0?'Not used (Off): car only.':(v.veh==3?'Not used while the trailer is off (the Trailer switch at the top of the main screen).'
+    :'Not used: the vehicle has no trailer. The pairing is kept for when it has one.');else if(v.rs==1)s='No repeater paired. Tap Search, then Pair.';
   else if(v.rs==2)s=v.rA==4294967295?nm+': paired, NOT HEARD since start-up.':nm+': paired, NOT HEARD for '+span(v.rA*1000)+'.';
   else{s=nm+': ACTIVE, heard '+v.rA+' s ago'+(v.rRssi?', link '+v.rRssi+' dBm':'')+'.';
     if(v.rR)s+='\nBLE '+radioTxt(v.rR,v.rB,1)+', 433 MHz '+radioTxt(v.rR,v.r4,2)+', filter '+(v.rFo?'OFF':'on')+'.';
@@ -655,7 +675,7 @@ function mnRefresh(){
   // Sensors
   if(mn.sensSig!=laySig){mn.sensSig=laySig;const L=mn.slist;L.textContent='';
     if(!v.t.length)E('div','note','No sensors yet - tap Scan.',L);
-    v.t.forEach(t=>{const r=row(L,t.ti,vehName(t.v,false)+' '+(t.p?posCode(t.p):'')+'    '+t.k+'    '+t.fam);r.classList.add('click');
+    v.t.forEach(t=>{const r=row(L,t.ti,vehName(t.v,false)+' '+(t.p?posCode(t.p):'')+(t.pk?' (trailer off)':'')+'    '+t.k+'    '+t.fam);r.classList.add('click');
       E('div','tag','\u203a',r).style.color='#555';r.onclick=()=>asOpen(t.k,t.ti+'   '+t.k+'   '+t.fam);});}
   // Limits
   for(let i=0;i<7;i++){if(!lim.dirty[i]&&!held(lim.hold[i])&&(!lim.init||lim.v[i]!==v.lim[i])){lim.v[i]=v.lim[i];limShow(i);}}
@@ -690,6 +710,7 @@ function onSnap(j){
   for(const k in pend){const i=findT(k);if(i>=0){const t=S.t[i];pend[k].m&=~(t.ak|(~t.al&255));}
     if(i<0||Date.now()-pend[k].at>ACKWAIT||!pend[k].m)delete pend[k];}
   if(!S.sf)statAckUntil=0;
+  trUpd();
   // A new alarm opens the close-up of that tyre (the newest if several) and shows its page
   let popI=-1,popAt=0;
   S.t.forEach((t,i)=>{const added=t.al&~(prevAl[t.k]||0)&~t.ak&255;if(!added)return;

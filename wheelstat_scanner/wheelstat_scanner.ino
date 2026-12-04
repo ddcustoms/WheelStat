@@ -271,6 +271,10 @@ volatile uint8_t radioMode = WS_RADIO_BLE;   // local radios (persisted); repeat
 uint8_t       vehType      = VT_NONE;   // GuiVehType; VT_NONE = not set up (the screen opens the wizard)
 uint8_t       trailerAxles = 2;
 bool          spareTyres   = true;
+// Car + trailer only: the trailer is hitched ("trailer on|off", the slider on the screen; saved).
+// Off sets the trailer's tyres aside (kept, but not shown or checked) and stops using the repeater.
+bool          trailerOn    = true;
+uint32_t      trailerSinceMs = 0;       // when the trailer was last switched on (grace for "sensor lost")
 uint8_t       wizardReq    = 0;         // "wizard": the screen opens the setup wizard when this changes
 
 // Touchscreen bookkeeping (loop() only)
@@ -320,6 +324,7 @@ struct Discovered {
 };
 
 volatile RepeaterMode rptMode        = RPT_AUTO;
+volatile bool         rptAllowed     = true;   // false while there is no trailer: the repeater is only used with one
 RepeaterInfo          rpt;
 Discovered            seenRpt[MAX_DISCOVERED];
 
@@ -422,6 +427,13 @@ const char* vehTypeName(uint8_t t) {
   }
   return "not set up";
 }
+
+// The trailer is in use: set up as car + trailer and switched on. A unit that was never set up
+// (no wizard run, e.g. serial only) counts as in use, so nothing changes for it.
+bool trailerActive() { return vehType == VT_NONE || (vehType == VT_CAR_TRAILER && trailerOn); }
+
+// A trailer tyre while the trailer is not in use: kept with its name and wheel, not shown or checked
+bool sensorParked(const Sensor& sn) { return sn.vehicle == VEH_TRAILER && !trailerActive(); }
 
 uint8_t posMake(uint8_t axle, bool right) { return (uint8_t)(2 + (axle - 1) * 2 + (right ? 1 : 0)); }
 bool    posCenter(uint8_t p) { return p >= POS_CENTER && p <= POS_MAX; }
@@ -612,6 +624,7 @@ void loadVehicle() {
   uint8_t t = prefs.getUChar("vtype", VT_NONE);
   uint8_t a = prefs.getUChar("taxles", 2);
   spareTyres = prefs.getBool("spares", true);
+  trailerOn  = prefs.getBool("trailer", true);
   prefs.end();
   vehType = (t <= VT_CAR_TRAILER) ? t : (uint8_t)VT_NONE;
   trailerAxles = (a >= 1 && a <= MAX_AXLES) ? a : 2;
@@ -622,6 +635,7 @@ void saveVehicle() {
   prefs.putUChar("vtype", vehType);
   prefs.putUChar("taxles", trailerAxles);
   prefs.putBool("spares", spareTyres);
+  prefs.putBool("trailer", trailerOn);
   prefs.end();
 }
 
@@ -785,7 +799,7 @@ bool parseMacBytes(const String& str, uint8_t* out) {
 bool macEq(const uint8_t* a, const uint8_t* b) { return memcmp(a, b, 6) == 0; }
 
 RepeaterState repeaterState() {
-  if (rptMode == RPT_OFF) return RS_DISABLED;
+  if (rptMode == RPT_OFF || !rptAllowed) return RS_DISABLED;   // off, or no trailer
   if (!rpt.paired)        return RS_UNPAIRED;
   if (rpt.lastHeard != 0 && millis() - rpt.lastHeard < REPEATER_TIMEOUT_MS) return RS_ACTIVE;
   return RS_SEARCHING;
@@ -793,7 +807,7 @@ RepeaterState repeaterState() {
 
 const char* repeaterStateName(RepeaterState st) {
   switch (st) {
-    case RS_DISABLED:  return "DISABLED (mode OFF)";
+    case RS_DISABLED:  return rptMode == RPT_OFF ? "DISABLED (mode OFF)" : "NOT USED (no trailer)";
     case RS_UNPAIRED:  return "NOT PAIRED";
     case RS_SEARCHING: return "SEARCHING (paired, not heard)";
     case RS_ACTIVE:    return "ACTIVE";
@@ -887,8 +901,8 @@ void handleNowPacket(const uint8_t* src, const uint8_t* data, int len, int rssi)
     seenRpt[di].rssi      = (int8_t)rssi;
     seenRpt[di].lastHeard = now;
 
-    // The paired repeater: record its status (ignored while mode is OFF)
-    if (rptMode != RPT_OFF && rpt.paired && macEq(rpt.mac, src)) {
+    // The paired repeater: record its status (ignored while mode is OFF or there is no trailer)
+    if (rptMode != RPT_OFF && rptAllowed && rpt.paired && macEq(rpt.mac, src)) {
       rpt.lastHeard    = now;
       rpt.uptimeS      = hb.uptimeS;
       rpt.forwarded    = hb.forwarded;
@@ -916,7 +930,7 @@ void handleNowPacket(const uint8_t* src, const uint8_t* data, int len, int rssi)
     uint32_t now = millis();
 
     portENTER_CRITICAL(&mux);
-    if (rptMode != RPT_OFF && rpt.paired && macEq(rpt.mac, src)) {
+    if (rptMode != RPT_OFF && rptAllowed && rpt.paired && macEq(rpt.mac, src)) {
       rpt.lastHeard = now;                               // sensor traffic also proves the link is alive
       rxPushLocked(it);
     }
@@ -1428,6 +1442,9 @@ void printRepeater() {
   portEXIT_CRITICAL(&mux);
 
   Con.printf("Repeater mode : %s\n", m == RPT_OFF ? "OFF" : (m == RPT_AUTO ? "AUTO" : "ON"));
+  if (!rptAllowed)
+    Con.printf("               not used: %s (the repeater is only used with a trailer)\n",
+               vehType == VT_CAR_TRAILER ? "the trailer is switched off" : "the vehicle has no trailer");
   Con.printf("Repeater state: %s\n", repeaterStateName(repeaterState()));
   Con.printf("Paired MAC    : %s\n", r.paired ? macToStr(r.mac).c_str() : "(none)");
   if (r.paired && r.name[0]) Con.printf("Repeater name : %s\n", r.name);
@@ -1547,7 +1564,7 @@ void doScanCommand(int seconds) {
   portEXIT_CRITICAL(&mux);
 
   uint8_t m = radioMode;
-  bool rptOn = rptMode != RPT_OFF && rpt.paired;
+  bool rptOn = rptMode != RPT_OFF && rptAllowed && rpt.paired;
   if (WS_ENABLE_LINK)
     Con.printf("Scanning for %d s (RF unit %s%s%s)...\n", seconds, wsRadioModeName(m),
                   rfUnitConnected() ? "" : " - RF unit NOT CONNECTED, see 'rfunit'", rptOn ? " + repeater" : "");
@@ -1774,7 +1791,7 @@ void vehicleCommand(String rest) {
   w.toLowerCase();
   if (w.length() == 0) {
     Con.printf("Vehicle: %s", vehTypeName(vehType));
-    if (vehType == VT_CAR_TRAILER) Con.printf(", trailer axles %u", (unsigned)trailerAxles);
+    if (vehType == VT_CAR_TRAILER) Con.printf(", trailer axles %u, trailer %s", (unsigned)trailerAxles, trailerOn ? "on" : "OFF");
     if (vehType != VT_BIKE && vehType != VT_NONE) Con.printf(", spare tyres %s", spareTyres ? "yes" : "no");
     Con.println();
     return;
@@ -1796,12 +1813,80 @@ void vehicleCommand(String rest) {
     else { Con.printf("Not understood: %s\n", o.c_str()); return; }
   }
   if (t == VT_BIKE) spare = false;
+  if (t == VT_CAR_TRAILER && vehType != VT_CAR_TRAILER) trailerOn = true;   // a trailer set up again is in use
   vehType = t;
   trailerAxles = axles;
   spareTyres = spare;
   saveVehicle();
+  applyTrailerState(true);
   vehicleCommand("");
   guiNote("Vehicle saved: %s", vehTypeName(vehType));
+}
+
+// trailer [on|off]: the trailer is hitched or not (car + trailer only). Off keeps the trailer's
+// sensors with their names and wheels, but stops showing and checking them and stops using the
+// repeater, so unhitching raises no "sensor lost" alarms. On brings it all back as it was.
+void trailerCommand(String rest) {
+  rest.trim();
+  rest.toLowerCase();
+  if (rest.length() == 0) {
+    if (vehType == VT_CAR_TRAILER)
+      Con.printf("Trailer %s\n", trailerOn ? "ON: its tyres are monitored and the repeater is used"
+                                           : "OFF: its tyres are not shown or checked, and the repeater is not used");
+    else if (vehType == VT_NONE)
+      Con.println("Vehicle not set up: every tyre is monitored and the repeater is used.");
+    else
+      Con.printf("No trailer: the vehicle is set to %s, so trailer tyres and the repeater are not used.\n", vehTypeName(vehType));
+    return;
+  }
+  bool on;
+  if      (rest == "on")  on = true;
+  else if (rest == "off") on = false;
+  else { Con.println("Usage: trailer [on|off]"); return; }
+  if (vehType != VT_CAR_TRAILER) {
+    Con.printf("The vehicle is set to %s, without a trailer. Set it with: vehicle car+trailer\n", vehTypeName(vehType));
+    return;
+  }
+  if (on == trailerOn) { Con.printf("Trailer is already %s.\n", on ? "on" : "off"); return; }
+  trailerOn = on;
+  saveVehicle();
+  applyTrailerState(true);
+}
+
+// Follows the trailer switch and the vehicle type: the trailer's tyres are set aside or brought
+// back, and the repeater (only used with a trailer) is ignored or used. Called after every change
+// and once at start-up.
+void applyTrailerState(bool announce) {
+  static bool first = true, last = true;
+  bool active = trailerActive();
+  rptAllowed = active;
+  if (!first && active == last) return;
+  bool startup = first;
+  first = false;
+  last = active;
+  if (active) trailerSinceMs = millis();   // its sensors get the full "lost" time to be heard again
+
+  int n = 0;
+  for (auto& sn : sensors) {
+    if (sn.vehicle != VEH_TRAILER) continue;
+    n++;
+    if (!active) {                          // nothing stays red or in the alarm bar
+      logCloseSensor(sn.addr);
+      sn.alarmActive = 0;
+      sn.acked = 0;
+      sn.muted = false;
+    }
+  }
+  if (startup || !announce) return;
+  if (active) {
+    Con.printf("Trailer ON: its %d tyre%s monitored again; the repeater is used.\n", n, n == 1 ? " is" : "s are");
+    if (!isnan(lim.lostSec)) Con.printf("A trailer tyre not heard within %.0f s raises \"sensor lost\".\n", lim.lostSec);
+    guiNote("Trailer on: its tyres are monitored again");
+  } else {
+    Con.printf("Trailer OFF: its %d tyre%s kept but not shown or checked, and the repeater is not used.%s\n",
+               n, n == 1 ? " is" : "s are", vehType == VT_CAR_TRAILER ? " Turn it back on with: trailer on" : "");
+    guiNote("Trailer off: its tyres are not checked until it is turned on again");
+  }
 }
 
 // ------------------------------------------------------------------
@@ -1961,14 +2046,22 @@ void printLost(const Sensor& sn, uint32_t ageSec, bool reminder) {
 
 // "Sensor lost" detection + 60 s reminders. Runs from loop(); only while monitoring.
 void serviceAlarms() {
+  // A tyre moved onto a trailer that is switched off drops its alarms (it is not checked now)
+  for (auto& sn : sensors) {
+    if (!sn.alarmActive || !sensorParked(sn)) continue;
+    logCloseSensor(sn.addr);
+    sn.alarmActive = 0; sn.acked = 0; sn.muted = false;
+  }
   if (!monitoring || isnan(lim.lostSec)) return;
   uint32_t now    = millis();
   uint32_t lostMs = (uint32_t)(lim.lostSec * 1000.0f);
 
   for (size_t i = 0; i < sensors.size(); i++) {
     Sensor& sn = sensors[i];
+    if (sensorParked(sn)) continue;                                   // trailer off: not checked
     uint32_t ref = sn.lastSeen;                                       // when it was last heard...
     if (ref == 0 || (int32_t)(monitorStartMs - ref) > 0) ref = monitorStartMs;   // ...or since monitoring started
+    if (sn.vehicle == VEH_TRAILER && (int32_t)(trailerSinceMs - ref) > 0) ref = trailerSinceMs;   // ...or since the trailer was switched on
     bool lost = (now - ref) > lostMs;
     bool was  = (sn.alarmActive & AL_LOST) != 0;
     uint8_t li = alarmIndex(AL_LOST);
@@ -2146,7 +2239,12 @@ void printSensors() {
     for (size_t i = 0; i < sensors.size(); i++) {
       Sensor& s = sensors[i];
       if (s.vehicle != v) continue;
-      if (!header) { Con.printf("%s:\n", v == VEH_NONE ? "Not assigned (use: assign <idx> car|trailer)" : vehicleName(v)); header = true; }
+      if (!header) {
+        Con.printf("%s%s:\n", v == VEH_NONE ? "Not assigned (use: assign <idx> car|trailer)" : vehicleName(v),
+                   !sensorParked(s) ? "" : (vehType == VT_CAR_TRAILER ? " - trailer OFF, not checked (turn on with: trailer on)"
+                                                                       : " - the vehicle has no trailer, not checked"));
+        header = true;
+      }
       Con.printf("  [%u] %-*s %-5s %-22s %-16s ", (unsigned)i, (int)MAX_NAME_LEN, s.label.c_str(),
                     posName(s.pos).c_str(), s.addr.c_str(), familyName(s.family));
       if (s.lastSeen == 0) {
@@ -2165,7 +2263,7 @@ void printSensors() {
 }
 
 // Decode any sensors that received fresh data (done outside the BLE callback)
-void processFresh(bool print) {
+void processFresh(bool printAll) {
   for (size_t i = 0; i < sensors.size(); i++) {
     uint8_t  raw[MAX_RAW];
     size_t   len = 0;
@@ -2186,13 +2284,17 @@ void processFresh(bool print) {
 
     if (len == 0) continue;
 
+    // Trailer off: the reading is kept (it is fresh when the trailer comes back), but not printed
+    // or checked against the limits
+    bool parked = sensorParked(sensors[i]);
+    bool print  = printAll && !parked;
     TPMSReading r;
     if (decodeTPMS(sensors[i].family, raw, len, r)) {
       sensors[i].last = r;
       sensors[i].hasReading = true;
       sensors[i].muted = false;      // valid data again: remove the mute straight away
       if (print) Con.printf("%s %s: %s\n", srcTag(src, sensors[i]), sensorTitle(sensors[i]).c_str(), describe(r).c_str());
-      evalAlarms(sensors[i], r, src, seenAt, rssi);
+      if (!parked) evalAlarms(sensors[i], r, src, seenAt, rssi);
     } else if (print && millis() - sensors[i].lastRawPrint > 5000) {
       // No decoder (or decode failed): dump raw bytes so the layout can be worked out
       sensors[i].lastRawPrint = millis();
@@ -2209,7 +2311,7 @@ void printHelp() {
   Con.println(F("Commands: scan [sec] | list | add <idx> [name] | addmac <mac|433 key> [name] |\n"
                    "          name <idx> <name> | assign <idx> car|trailer|none |\n"
                    "          pos <idx> 1L..4R|1C|spare|none | place <key> car|trailer|none [pos] |\n"
-                   "          vehicle [bike|car|car+trailer [axles] [spare|nospare]] | wizard |\n"
+                   "          vehicle [bike|car|car+trailer [axles] [spare|nospare]] | trailer [on|off] | wizard |\n"
                    "          remove <idx|key> | sensors | monitor on|off | filter on|off |\n"
                    "          radio [ble|433|both] | radio profile <idx> |\n"
                    "          repeater [auto|on|off|scan|add <idx>|unpair|mac <mac>] | rfunit [swap] |\n"
@@ -2317,6 +2419,7 @@ void handleCommand(String line) {
   else if (cmd == "pos")    posCommand(rest);
   else if (cmd == "place")  placeCommand(rest);
   else if (cmd == "vehicle") vehicleCommand(rest);
+  else if (cmd == "trailer") trailerCommand(rest);
   else if (cmd == "wizard") {
     wizardReq++;
     if (WS_ENABLE_GUI || webRunning()) Con.println("Setup wizard opened on the screen / web page.");
@@ -2496,6 +2599,7 @@ void guiPublish() {
   g.vehType      = vehType;
   g.trailerAxles = trailerAxles;
   g.spares       = spareTyres;
+  g.trailerOn    = trailerOn;
   g.wizardReq    = wizardReq;
   g.uptimeS      = millis() / 1000;
   const Limits def = Limits();
@@ -2619,6 +2723,7 @@ void guiPublish() {
     t.idx = (uint8_t)i;
     t.vehicle = sn.vehicle;
     t.pos = sn.pos;
+    t.parked = sensorParked(sn);
     t.alarms = sn.alarmActive;
     t.acked = sn.acked;
     t.seen = lastSeen != 0;
@@ -2681,6 +2786,7 @@ void setup() {
   loadLimits();
   loadRadio();
   loadVehicle();
+  applyTrailerState(false);   // trailer off or no trailer: its tyres set aside, repeater not used
   memset(&alarmLog, 0, sizeof(alarmLog));
   cmdCounter = (uint8_t)random(256);   // hardware RNG: a restart does not repeat the last command id
   bool haveScreen = guiBegin();   // touchscreen (false on boards without one)

@@ -20,14 +20,14 @@ The wizard opens by itself on the first power-up, and on every power-up until a 
 | Step | What you choose |
 |---|---|
 | 1. Vehicle | **Bike**, **Car** or **Car + trailer**. For a trailer, also choose its number of axles (1–3). Choose whether there are spare tyres. |
-| 2. Repeater | **No** or **Yes**. With Yes, tap **Search**, then **Pair** next to your repeater ("Caravan"). The repeater must be powered. |
-| 3. Radios | BLE, 433 MHz or Both, for the car (RF unit) and for the repeater |
+| 2. Repeater | Car + trailer only: **No** or **Yes**. With Yes, tap **Search**, then **Pair** next to your repeater ("Caravan"). The repeater must be powered. For a car or a bike this step only says that no repeater is needed. |
+| 3. Radios | BLE, 433 MHz or Both, for the car (RF unit) and for the repeater (car + trailer only) |
 | 4. Save | A summary of your choices. **Reset alarm limits** puts every limit back to its default. Leave it off to keep limits you have already set. |
 | 5. Scan | **Yes, scan now** starts a sensor scan. **Not now** finishes the wizard. |
 
 **Save** also:
 - turns the TPMS filter on;
-- sets the repeater to Auto (or Off if you chose No);
+- for car + trailer, sets the repeater to Auto (or Off if you chose No). For a car or a bike, the repeater setting and its pairing are left as they are, ready for when a trailer is set up again;
 - starts monitoring if any sensors are saved.
 
 **Skip** saves only the vehicle type, so the wizard doesn't open again.
@@ -59,10 +59,25 @@ Tap a tile to open the **close-up**, which shows:
 | Item | What it does |
 |---|---|
 | **Menu** | Opens the [menu](#the-menu) |
-| **‹ ›** | Shown when there are more tyres than fit on one screen: switches pages |
+| **Trailer** switch | Shown only when the vehicle is set to car + trailer. See [Trailer on and off](#trailer-on-and-off). |
+| **‹ 1 / 2 ›** | Shown when there are more tyres than fit on one screen: switches pages |
 | **Status box** | Shows whether the RF unit and the repeater are connected. Tap it to open the matching menu tab. **It flashes red** when the RF unit is not connected (after 8 s) or the repeater is lost. Tap it once to acknowledge, and the flashing stops. |
 
 "Repeater not heard" counts as a fault only when the repeater mode is **On**, or when the repeater has been heard since power-up. A car-only setup with the repeater on Auto never flashes for a repeater that isn't there.
+
+### Trailer on and off
+
+With the vehicle set to **car + trailer**, the header has a **Trailer** switch. Use it when you unhitch and hitch the trailer, so you don't have to set anything up again.
+
+- **Trailer off:** the switch asks first, because it stops the trailer's alarms. Then:
+  - the trailer's sensors are kept, with their names and wheels, but their tiles are hidden and they raise no alarms (so unhitching doesn't set off "sensor lost");
+  - any trailer alarm that was showing is cleared;
+  - the repeater is not used, and "Repeater not heard" is not a fault.
+- **Trailer on:** one tap brings everything back as it was. Each trailer tyre then has the full "sensor lost" time (180 s by default) to be heard again before it raises an alarm.
+
+The choice is saved, so it is the same after a restart. From the serial console use `trailer on` or `trailer off`, and on the web page use the same switch in its header.
+
+When the vehicle is set to **car** or **bike**, the trailer's sensors are kept in the same way and the repeater is not used at all: it is only for a trailer. Its pairing and mode are kept. Setting the vehicle back to **car + trailer** (with the setup wizard or `vehicle car+trailer`) turns the trailer on again.
 
 ## Alarms
 
@@ -100,7 +115,7 @@ Tap **Menu** in the header. On/off settings are slide switches (green = on), and
 
 | Tab | Contents |
 |---|---|
-| **Display** | Monitoring on/off. Vehicle type, with **Setup wizard**. Number of sensors, with **Remove all** (asks first). **Web page (Wi-Fi)** on/off, with the network name, password and phones connected, and **Password** to change it (see [Web page](web.md)). About. |
+| **Display** | Monitoring on/off. Vehicle type and whether the trailer is on, with **Setup wizard**. Number of sensors, with **Remove all** (asks first). **Web page (Wi-Fi)** on/off, with the network name, password and phones connected, and **Password** to change it (see [Web page](web.md)). About. |
 | **RF unit** | Connection status. Radios: **BLE / 433 MHz / Both**. TPMS filter on/off. **Scan**. |
 | **Repeater** | Status (name, signal, uptime, sensors it hears). Mode: **Off / Auto / On**. Pairing: **Search**, a list of repeaters in range with **Pair** buttons, and **Unpair**. The repeater's radios and its TPMS filter, which can only be changed while the repeater is paired and connected. |
 | **Sensors** | **Scan**, and the list of saved sensors. Tap a sensor to move it to another wheel or remove it. |
@@ -142,6 +157,8 @@ Axle 1 is always the front axle. A bike has **Front** and **Rear** (1C and 2C).
 | **Auto** (default after the wizard) | Uses the paired repeater whenever it is heard. No fault if it isn't there. |
 | **On** | Expects the repeater. "Repeater not heard" is a fault (flashing status) if it is silent for 15 s. |
 | **Off** | Ignores the repeater: car-only operation |
+
+Whatever the mode, the repeater is only used while there is a trailer: the vehicle is set to car + trailer and the **Trailer** switch is on. Otherwise it is ignored and never counts as a fault (see [Trailer on and off](#trailer-on-and-off)).
 
 **How readings are used:**
 - The car's sensors are always read directly by the RF unit, never only through the repeater.
@@ -201,7 +218,8 @@ Monitoring output is prefixed with where the reading came from: `[LOCAL BLE]`, `
 | `sensors` | Show saved sensors with their latest readings (raw data for undecoded sensors) |
 | `save` | Save sensors to flash (done automatically on changes) |
 | **Vehicle and setup** | |
-| `vehicle [bike\|car\|car+trailer [axles] [spare\|nospare]]` | Show or set the vehicle type (used for the wheel picture) |
+| `vehicle [bike\|car\|car+trailer [axles] [spare\|nospare]]` | Show or set the vehicle type (used for the wheel picture). Car or bike sets the trailer's tyres aside and stops using the repeater. |
+| `trailer [on\|off]` | Car + trailer only: the trailer is hitched or not (saved). Off keeps its tyres but doesn't show or check them, and doesn't use the repeater. |
 | `wizard` | Open the setup wizard on the screen |
 | **Monitoring and alarms** | |
 | `monitor on\|off` | Start or stop monitoring (starts at power-up when a screen is fitted and sensors are saved) |

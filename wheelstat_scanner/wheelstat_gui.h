@@ -44,6 +44,7 @@ struct GuiTyre {
   uint8_t  acked;               // acknowledged alarms
   bool     seen;                // heard at least once
   bool     decoded;             // has a decoded reading
+  bool     parked;              // a trailer tyre while the trailer is off: not shown or checked
   char     key[WS_GUI_KEY_LEN]; // sensor key (MAC or 433 key)
   char     label[25];           // user's name, e.g. "Axle 1 Right"
   char     title[40];           // "Car Axle 1 Right"
@@ -98,6 +99,7 @@ struct GuiSnapshot {
   uint8_t  vehType;             // GuiVehType; VT_NONE = not set up yet (wizard)
   uint8_t  trailerAxles;
   bool     spares;
+  bool     trailerOn;           // car + trailer: the trailer is switched on (the slider in the header)
   uint8_t  wizardReq;           // changes when "wizard" is typed: show the setup wizard
   float    lim[7];              // alarm limits, NAN = off (order: GUI_LIMIT_WORD)
   float    limDef[7];           // their defaults
@@ -304,6 +306,9 @@ static lv_obj_t* uiMenuBtn;
 static lv_obj_t* uiPrev;
 static lv_obj_t* uiNext;
 static lv_obj_t* uiPageLabel;
+static lv_obj_t* uiTrailerBox;      // "Trailer" + switch in the header (car + trailer only)
+static lv_obj_t* uiTrailerSw;
+static uint32_t  uiTrailerHold = 0; // keeps the user's choice while loop() applies it
 static lv_obj_t* uiStatusBox;
 static lv_obj_t* uiStatus;
 static lv_obj_t* uiArea;
@@ -606,6 +611,7 @@ static uint32_t uiCalcSig() {
     const GuiTyre& t = guiView.t[i];
     mix(t.vehicle);
     mix(t.pos);
+    mix(t.parked);
     for (const char* c = t.key; *c; c++) mix((uint8_t)*c);
     for (const char* c = t.label; *c; c++) mix((uint8_t)*c);
   }
@@ -851,6 +857,7 @@ static void uiAddCol(uint8_t group, int8_t top, int8_t bottom, int8_t mid) {
 
 static void uiBuildColumns() {
   bool placed[WS_GUI_MAX_TYRES] = {false};
+  for (uint8_t i = 0; i < guiView.count; i++) placed[i] = guiView.t[i].parked;   // trailer off: no tile
   uiColCount = 0;
   static const uint8_t GROUPS[] = { 1, 2, 0 };   // car, trailer, not assigned
   for (uint8_t g : GROUPS) {
@@ -959,7 +966,12 @@ static void uiRebuild() {
   lv_obj_clean(uiArea);
   uiTileCount = 0;
 
-  if (guiView.count == 0) {
+  if (guiView.count == 0 || uiColCount == 0) {
+    uiSetText(uiEmpty, guiView.count == 0
+      ? "No tyres set up yet.\n\nTap  " LV_SYMBOL_SETTINGS " Menu  >  RF unit  >  Scan for sensors,\n"
+        "then tap a sensor in the list and the wheel it is on."
+      : "The trailer is off, so its tyres are not shown or checked.\n\n"
+        "Turn it on with the Trailer switch at the top.");
     uiShow(uiEmpty, true);
     uiShow(uiPrev, false);
     uiShow(uiNext, false);
@@ -972,7 +984,7 @@ static void uiRebuild() {
   uiShow(uiPrev, paged);
   uiShow(uiNext, paged);
   char buf[24];
-  if (paged) snprintf(buf, sizeof(buf), "Page %u of %u", (unsigned)(uiPage + 1), (unsigned)uiPageCount);
+  if (paged) snprintf(buf, sizeof(buf), "%u / %u", (unsigned)(uiPage + 1), (unsigned)uiPageCount);
   else       buf[0] = 0;
   uiSetText(uiPageLabel, buf);
 
@@ -1080,6 +1092,7 @@ static void uiBarUpdate(uint32_t now) {
   int open = 0, active = 0;
   for (uint8_t i = 0; i < guiView.count; i++) {
     const GuiTyre& t = guiView.t[i];
+    if (t.parked) continue;
     for (uint8_t b = 0; b < 8; b++) if (t.alarms & (1 << b)) active++;
     uint8_t m = uiOpenAlarms(t);
     for (uint8_t b = 0; b < 8; b++) {
@@ -1147,6 +1160,24 @@ static void uiStatusUpdate(uint32_t now) {
 
 static void uiMenuClicked(lv_event_t* e) { (void)e; mnOpen(-1); }
 
+// Trailer switch: on at once; off asks first, because it stops the trailer's alarms
+static void uiTrailerOffDone() { uiTrailerHold = millis() + GUI_HOLD_MS; uiSwitchSet(uiTrailerSw, false); }
+static void uiTrailerChanged(lv_event_t* e) {
+  if (uiSwitchOn(e)) {
+    guiSendCommand("trailer on");
+    uiTrailerHold = millis() + GUI_HOLD_MS;
+  } else {
+    uiConfirm("Trailer unhitched?\nIts tyres are kept but no longer shown or checked, and the repeater is "
+              "not used, until you turn the trailer back on.", "Turn off", "trailer off", uiTrailerOffDone);
+    // no hold: the switch shows "on" again until the box is answered
+  }
+}
+
+static void uiTrailerUpdate(uint32_t now) {
+  uiShow(uiTrailerBox, guiView.vehType == VT_CAR_TRAILER);
+  if (!uiHeld(uiTrailerHold, now)) uiSwitchSet(uiTrailerSw, guiView.trailerOn);
+}
+
 // ------------------------------------------------------------------
 // Periodic update (LVGL task)
 // ------------------------------------------------------------------
@@ -1213,7 +1244,7 @@ static void uiTick(lv_timer_t* tm) {
     uiRebuild();
   }
 
-  if (guiView.seq) uiStatusUpdate(now);
+  if (guiView.seq) { uiStatusUpdate(now); uiTrailerUpdate(now); }
   if (uiToastUntil && !uiHeld(uiToastUntil, now)) { uiShow(uiToast, false); uiToastUntil = 0; }
   for (uint8_t k = 0; k < uiTileCount; k++) uiTileUpdate(uiTiles[k], now);
   uiBarUpdate(now);
@@ -1247,7 +1278,8 @@ bool guiBegin() {
   lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
   lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
 
-  // Header: name, menu button, page buttons (only when paged), status
+  // Header: name, menu button, trailer switch (car + trailer only), page buttons (only when
+  // paged), status. x: title 14, menu 176-316, trailer 326-486, pages 496-676, status 686-1016.
   lv_obj_t* hdr = uiBox(scr);
   lv_obj_set_size(hdr, GUI_W, GUI_HEADER_H);
   lv_obj_set_pos(hdr, 0, 0);
@@ -1256,16 +1288,27 @@ bool guiBegin() {
   uiTitle = uiLabel(hdr, &lv_font_montserrat_28, GUI_COL_TEXT);
   lv_label_set_text(uiTitle, "WheelStat");
   lv_obj_align(uiTitle, LV_ALIGN_LEFT_MID, 14, 0);
-  uiMenuBtn = uiButton(hdr, LV_SYMBOL_SETTINGS " Menu", 150, 44, uiMenuClicked);
-  lv_obj_align(uiMenuBtn, LV_ALIGN_LEFT_MID, 190, 0);
-  uiPrev = uiButton(hdr, LV_SYMBOL_LEFT, 64, 42, uiPageButton);
-  lv_obj_align(uiPrev, LV_ALIGN_CENTER, -130, 0);
-  uiNext = uiButton(hdr, LV_SYMBOL_RIGHT, 64, 42, uiPageButton);
-  lv_obj_align(uiNext, LV_ALIGN_CENTER, 130, 0);
+  uiMenuBtn = uiButton(hdr, LV_SYMBOL_SETTINGS " Menu", 140, 44, uiMenuClicked);
+  lv_obj_align(uiMenuBtn, LV_ALIGN_LEFT_MID, 176, 0);
+  uiTrailerBox = uiBox(hdr);
+  lv_obj_set_size(uiTrailerBox, 160, GUI_HEADER_H);
+  lv_obj_align(uiTrailerBox, LV_ALIGN_LEFT_MID, 326, 0);
+  lv_obj_t* tl = uiLabel(uiTrailerBox, &lv_font_montserrat_20, GUI_COL_TEXT);
+  lv_label_set_text(tl, "Trailer");
+  lv_obj_align(tl, LV_ALIGN_LEFT_MID, 0, 0);
+  uiTrailerSw = uiSwitch(uiTrailerBox, uiTrailerChanged);
+  lv_obj_set_size(uiTrailerSw, 80, 42);
+  lv_obj_align(uiTrailerSw, LV_ALIGN_RIGHT_MID, 0, 0);
+  lv_obj_set_ext_click_area(uiTrailerSw, 4);
+  uiShow(uiTrailerBox, false);
+  uiPrev = uiButton(hdr, LV_SYMBOL_LEFT, 56, 42, uiPageButton);
+  lv_obj_align(uiPrev, LV_ALIGN_LEFT_MID, 496, 0);
+  uiNext = uiButton(hdr, LV_SYMBOL_RIGHT, 56, 42, uiPageButton);
+  lv_obj_align(uiNext, LV_ALIGN_LEFT_MID, 620, 0);
   uiPageLabel = uiLabel(hdr, &lv_font_montserrat_24, GUI_COL_TEXT);
-  lv_obj_set_width(uiPageLabel, 180);
+  lv_obj_set_width(uiPageLabel, 68);
   lv_obj_set_style_text_align(uiPageLabel, LV_TEXT_ALIGN_CENTER, 0);
-  lv_obj_align(uiPageLabel, LV_ALIGN_CENTER, 0, 0);
+  lv_obj_align(uiPageLabel, LV_ALIGN_LEFT_MID, 552, 0);
   uiShow(uiPrev, false);
   uiShow(uiNext, false);
   uiStatusBox = uiBox(hdr);

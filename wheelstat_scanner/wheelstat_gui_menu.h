@@ -401,16 +401,19 @@ static const char* wzTypeWord(uint8_t t) {
   return t == VT_BIKE ? "bike" : (t == VT_CAR ? "car" : "car+trailer");
 }
 
+// The repeater is only used with a trailer: a car or bike set-up leaves its setting (and pairing) alone
+static bool wzUsesRpt() { return wzType == VT_CAR_TRAILER && wzRpt; }
+
 // Saves the choices: each line is an ordinary serial command
 static void wzApply() {
   if (wzType == VT_CAR_TRAILER) guiSendf("vehicle %s %u %s", wzTypeWord(wzType), (unsigned)wzAxles, wzSpares ? "spare" : "nospare");
   else                          guiSendf("vehicle %s %s", wzTypeWord(wzType), (wzSpares && wzType != VT_BIKE) ? "spare" : "nospare");
-  guiSendf("repeater %s", wzRpt ? "auto" : "off");
+  if (wzType == VT_CAR_TRAILER) guiSendf("repeater %s", wzRpt ? "auto" : "off");
   guiSendf("radio %s", MN_RADIO_WORD[(wzRadio - 1) % 3]);
   guiSendCommand("filter on");
   if (wzLimits) guiSendCommand("limit default");
   if (guiView.count) guiSendCommand("monitor on");
-  if (wzRpt && guiView.rptPaired) guiSendf("rpt radio %s", MN_RADIO_WORD[(wzRptRadio - 1) % 3]);
+  if (wzUsesRpt() && guiView.rptPaired) guiSendf("rpt radio %s", MN_RADIO_WORD[(wzRptRadio - 1) % 3]);
 }
 
 static void wzSkipClicked(lv_event_t* e) {
@@ -503,6 +506,10 @@ static void wzBuild() {
       lv_obj_t* sw = uiSwitch(r, wzSparesChanged);
       uiSwitchSet(sw, wzSpares);
     }
+  } else if (wzStep == 1 && wzType != VT_CAR_TRAILER) {
+    wzHeading("No repeater needed",
+              "The repeater is only used with a trailer, so it stays off for a car or a bike. "
+              "If one is paired, the pairing is kept for when you set up a trailer.");
   } else if (wzStep == 1) {
     wzHeading("Is there a WheelStat repeater?",
               "The repeater sits in the trailer and passes the trailer's tyres on to this display.");
@@ -525,7 +532,7 @@ static void wzBuild() {
     lv_obj_t* r = uiRow(wzBody, guiView.link ? "Car sensors (RF unit)" : "Car sensors", nullptr);
     lv_obj_t* seg = uiSegment(r, MN_RADIO_MAP, 420, wzRadioChanged);
     uiSegmentSet(seg, wzRadio - 1);
-    if (wzRpt) {
+    if (wzUsesRpt()) {
       lv_obj_t* r2 = uiRow(wzBody, "Trailer sensors (repeater)",
                            guiView.rptPaired ? nullptr : "The repeater is set once it is paired (Menu > Repeater).");
       lv_obj_t* seg2 = uiSegment(r2, MN_RADIO_MAP, 420, wzRptRadioChanged);
@@ -538,9 +545,10 @@ static void wzBuild() {
     uiCat(buf, sizeof(buf), n, "%s", wzType == VT_BIKE ? "Bike" : (wzType == VT_CAR ? "Car" : "Car + trailer"));
     if (wzType == VT_CAR_TRAILER) uiCat(buf, sizeof(buf), n, " (trailer with %u axle%s)", (unsigned)wzAxles, wzAxles > 1 ? "s" : "");
     if (wzType != VT_BIKE) uiCat(buf, sizeof(buf), n, ", %s", wzSpares ? "spare tyres" : "no spare tyres");
-    uiCat(buf, sizeof(buf), n, "\nRepeater: %s\nRadios: %s", wzRpt ? (guiView.rptPaired ? "yes, paired" : "yes (pair it later)") : "none",
+    uiCat(buf, sizeof(buf), n, "\nRepeater: %s\nRadios: %s",
+          wzType != VT_CAR_TRAILER ? "not used (no trailer)" : (wzRpt ? (guiView.rptPaired ? "yes, paired" : "yes (pair it later)") : "none"),
           MN_RADIO_MAP[(wzRadio - 1) % 3]);
-    if (wzRpt) uiCat(buf, sizeof(buf), n, " on the car, %s on the repeater", MN_RADIO_MAP[(wzRptRadio - 1) % 3]);
+    if (wzUsesRpt()) uiCat(buf, sizeof(buf), n, " on the car, %s on the repeater", MN_RADIO_MAP[(wzRptRadio - 1) % 3]);
     uiCat(buf, sizeof(buf), n, "\nTPMS filter on, monitoring on once sensors are placed.");
     lv_obj_t* s = uiLabel(wzBody, &lv_font_montserrat_24, GUI_COL_TEXT);
     lv_obj_set_width(s, lv_pct(100));
@@ -961,8 +969,8 @@ static void mnBuildSensors() {
     const GuiTyre& t = guiView.t[i];
     char code[8], s[100];
     uiPosCode(t.pos, code, sizeof(code));
-    snprintf(s, sizeof(s), "%s %s    %s    %s", uiVehicleName(t.vehicle, false), t.pos ? code : "",
-             t.key, t.family);
+    snprintf(s, sizeof(s), "%s %s%s    %s    %s", uiVehicleName(t.vehicle, false), t.pos ? code : "",
+             t.parked ? " (trailer off)" : "", t.key, t.family);
     lv_obj_t* row = uiRow(mnSensList, t.title, s);
     lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(row, mnSensClicked, LV_EVENT_CLICKED, (void*)(intptr_t)i);
@@ -1012,6 +1020,9 @@ static void mnRefresh(uint32_t now) {
     uiCat(buf, sizeof(buf), n, "%s", v.vehType == VT_CAR ? "Car" : "Car + trailer");
     if (v.vehType == VT_CAR_TRAILER) uiCat(buf, sizeof(buf), n, ", trailer with %u axle%s", (unsigned)v.trailerAxles, v.trailerAxles > 1 ? "s" : "");
     uiCat(buf, sizeof(buf), n, ", %s.", v.spares ? "spare tyres with sensors" : "no spare tyre sensors");
+    if (v.vehType == VT_CAR_TRAILER)
+      uiCat(buf, sizeof(buf), n, "\nTrailer %s (the Trailer switch at the top of the main screen).",
+            v.trailerOn ? "on" : "OFF: its tyres are not shown or checked");
   }
   uiSetText(mnVehSub, buf);
   snprintf(buf, sizeof(buf), "%u tyre sensor%s monitored (max %u). Placed and named in the Sensors tab.",
@@ -1055,7 +1066,11 @@ static void mnRefresh(uint32_t now) {
   n = 0; buf[0] = 0;
   const char* nm = v.rptName[0] ? v.rptName : "repeater";
   switch (v.rptState) {
-    case 0: uiCat(buf, sizeof(buf), n, "Not used (Off): car only."); break;
+    case 0:
+      if (v.rptMode == 0)                  uiCat(buf, sizeof(buf), n, "Not used (Off): car only.");
+      else if (v.vehType == VT_CAR_TRAILER) uiCat(buf, sizeof(buf), n, "Not used while the trailer is off (the Trailer switch at the top of the main screen).");
+      else                                  uiCat(buf, sizeof(buf), n, "Not used: the vehicle has no trailer. The pairing is kept for when it has one.");
+      break;
     case 1: uiCat(buf, sizeof(buf), n, "No repeater paired. Tap Search, then Pair."); break;
     case 2:
       if (v.rptAgeS == 0xFFFFFFFF) uiCat(buf, sizeof(buf), n, "%s: paired, NOT HEARD since start-up.", nm);
