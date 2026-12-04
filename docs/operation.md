@@ -61,6 +61,7 @@ Tap a tile to open the **close-up**, which shows:
 | **Menu** | Opens the [menu](#the-menu) |
 | **Trailer** switch | Shown only when the vehicle is set to car + trailer. See [Trailer on and off](#trailer-on-and-off). |
 | **‹ 1 / 2 ›** | Shown when there are more tyres than fit on one screen: switches pages |
+| **Dim** | Night setting: dims the whole screen to 60 % brightness (turns green while dimmed). Tap again for full brightness. The level is set in **Menu > Display > Screen dimming**. Saved, so it stays dimmed after a restart. |
 | **Status box** | Shows whether the RF unit and the repeater are connected. Tap it to open the matching menu tab. **It flashes red** when the RF unit is not connected (after 8 s) or the repeater is lost. Tap it once to acknowledge, and the flashing stops. |
 
 "Repeater not heard" counts as a fault only when the repeater mode is **On**, or when the repeater has been heard since power-up. A car-only setup with the repeater on Auto never flashes for a repeater that isn't there.
@@ -78,6 +79,12 @@ With the vehicle set to **car + trailer**, the header has a **Trailer** switch. 
 The choice is saved, so it is the same after a restart. From the serial console use `trailer on` or `trailer off`, and on the web page use the same switch in its header.
 
 When the vehicle is set to **car** or **bike**, the trailer's sensors are kept in the same way and the repeater is not used at all: it is only for a trailer. Its pairing and mode are kept. Setting the vehicle back to **car + trailer** (with the setup wizard or `vehicle car+trailer`) turns the trailer on again.
+
+### Dimming at night
+
+The Waveshare board can only switch its backlight fully on or off; it has no brightness control. So **Dim** darkens the picture instead: a dark veil over everything, menus and pop-ups included, that lets through about as much light as the backlight at that percentage would. Taps work as normal through it, and alarms still show in red.
+
+**Menu > Display > Screen dimming** chooses the dimmed brightness: 80, 60 (default), 40 or 25 %. Choosing one dims the screen straight away, so you can see the result. From the serial console: `dim on`, `dim off`, or `dim 30` for any level from 10 to 90 %. The web page is not dimmed: use the phone's own brightness.
 
 ## Alarms
 
@@ -117,7 +124,7 @@ Tap **Menu** in the header. On/off settings are slide switches (green = on), and
 
 | Tab | Contents |
 |---|---|
-| **Display** | Monitoring on/off. Vehicle type and whether the trailer is on, with **Setup wizard**. Number of sensors, with **Remove all** (asks first). **Web page (Wi-Fi)** on/off, with the network name, password and phones connected, and **Password** to change it (see [Web page](web.md)). About. |
+| **Display** | Monitoring on/off. Vehicle type and whether the trailer is on, with **Setup wizard**. Number of sensors, with **Remove all** (asks first). **Web page (Wi-Fi)** on/off, with the network name, password and phones connected, and **Password** to change it (see [Web page](web.md)). **Screen dimming** level (see [Dimming at night](#dimming-at-night)). About. |
 | **RF unit** | Connection status. Radios: **BLE / 433 MHz / Both**. TPMS filter on/off. **Scan**. |
 | **Repeater** | Status (name, signal, uptime, sensors it hears). Mode: **Off / Auto / On**. Pairing: **Search**, a list of repeaters in range with **Pair** buttons, and **Unpair**. The repeater's radios and its TPMS filter, which can only be changed while the repeater is paired and connected. |
 | **Sensors** | **Scan**, and the list of saved sensors. Tap a sensor to move it to another wheel or remove it. |
@@ -222,6 +229,7 @@ Monitoring output is prefixed with where the reading came from: `[LOCAL BLE]`, `
 | **Vehicle and setup** | |
 | `vehicle [bike\|car\|car+trailer [axles] [spare\|nospare]]` | Show or set the vehicle type (used for the wheel picture). Car or bike sets the trailer's tyres aside and stops using the repeater. |
 | `trailer [on\|off]` | Car + trailer only: the trailer is hitched or not (saved). Off keeps its tyres but doesn't show or check them, and doesn't use the repeater. |
+| `dim [on\|off\|<10-90>]` | Touchscreen only: dims the screen at night (saved). A number sets the dimmed brightness in % and dims. |
 | `wizard` | Open the setup wizard on the screen |
 | **Monitoring and alarms** | |
 | `monitor on\|off` | Start or stop monitoring (starts at power-up when a screen is fitted and sensors are saved) |

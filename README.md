@@ -55,6 +55,7 @@ WheelStat reads Bluetooth (BLE) and 433 MHz tyre-pressure sensors and shows ever
 - **Tap-to-assign.** After a scan, tap a sensor and then tap its wheel on a picture of your vehicle.
 - **Caravan repeater** over ESP-NOW. It needs no Wi-Fi network, and it re-sends readings so that a lost radio packet doesn't leave a gap.
 - **Trailer switch.** Unhitch the caravan and turn the trailer off with one switch at the top of the screen: its tyres are kept but not shown or checked, and the repeater is not used. Turn it back on and everything returns as it was.
+- **Night dimming.** A Dim button at the top of the screen drops it to 60 % brightness (adjustable) for driving at night.
 - **Values are always fresh.** Every reading is timed from when the sensor itself was heard, not from when a packet arrived. Old readings turn amber and then raise a "sensor lost" alarm.
 - **Full serial console** on USB. Every touchscreen action is also a serial command, so you can set up and debug without the screen. The RF unit and the repeater can be controlled from the display unit's console.
 - **Tyre sensor emulator** sketch for bench testing without real sensors.

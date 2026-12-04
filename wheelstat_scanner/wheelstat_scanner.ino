@@ -275,7 +275,10 @@ bool          spareTyres   = true;
 // Off sets the trailer's tyres aside (kept, but not shown or checked) and stops using the repeater.
 bool          trailerOn    = true;
 uint32_t      trailerSinceMs = 0;       // when the trailer was last switched on (grace for "sensor lost")
-uint8_t       wizardReq    = 0;         // "wizard": the screen opens the setup wizard when this changes
+// Touchscreen night dimming ("dim on|off|<10-90>", Dim on the screen; saved as "dim" / "dimpct")
+bool          screenDim    = false;
+uint8_t       dimPct       = 60;        // brightness when dimmed, %
+uint8_t       wizardReq    = 0;        // "wizard": the screen opens the setup wizard when this changes
 
 // Touchscreen bookkeeping (loop() only)
 uint32_t      foundSeq    = 0;          // a scan finished
@@ -636,6 +639,21 @@ void saveVehicle() {
   prefs.putUChar("taxles", trailerAxles);
   prefs.putBool("spares", spareTyres);
   prefs.putBool("trailer", trailerOn);
+  prefs.end();
+}
+
+void loadDim() {
+  prefs.begin("wheelstat", true);
+  screenDim = prefs.getBool("dim", false);
+  uint8_t p = prefs.getUChar("dimpct", 60);
+  prefs.end();
+  dimPct = (p >= 10 && p <= 90) ? p : 60;
+}
+
+void saveDim() {
+  prefs.begin("wheelstat", false);
+  prefs.putBool("dim", screenDim);
+  prefs.putUChar("dimpct", dimPct);
   prefs.end();
 }
 
@@ -1853,6 +1871,28 @@ void trailerCommand(String rest) {
   applyTrailerState(true);
 }
 
+// dim [on|off|<10-90>]: night setting for the touchscreen. A number sets the dimmed brightness in %
+// and dims. The 5B's backlight is only on or off, so the screen darkens the picture (uiDimApply).
+void dimCommand(String rest) {
+  rest.trim();
+  rest.toLowerCase();
+  if (!WS_ENABLE_GUI) { Con.println("This unit has no touchscreen."); return; }
+  if (rest.length() == 0) {
+    Con.printf("Screen dim %s (brightness when dimmed: %u %%)\n", screenDim ? "ON" : "off", (unsigned)dimPct);
+    return;
+  }
+  if      (rest == "on")  screenDim = true;
+  else if (rest == "off") screenDim = false;
+  else {
+    int p = rest.toInt();
+    if (p < 10 || p > 90) { Con.println("Usage: dim [on|off|<10-90>]   (a number is the brightness in % when dimmed)"); return; }
+    dimPct = (uint8_t)p;
+    screenDim = true;
+  }
+  saveDim();
+  Con.printf("Screen dim %s (brightness when dimmed: %u %%)\n", screenDim ? "ON" : "off", (unsigned)dimPct);
+}
+
 // Follows the trailer switch and the vehicle type: the trailer's tyres are set aside or brought
 // back, and the repeater (only used with a trailer) is ignored or used. Called after every change
 // and once at start-up.
@@ -2318,6 +2358,7 @@ void printHelp() {
                    "          rf <command> (run on the RF unit) | rpt <command> (run on the repeater) |\n"
                    "          limit [high|low|loss|temp|batt|signal|lost|default] [value|off] |\n"
                    "          alarms | ack [idx [alarm]] | ack status | log [clear] | save | clear | help"));
+  if (WS_ENABLE_GUI) Con.println(F("          dim [on|off|<10-90>]   (touchscreen brightness at night)"));
   if (WS_ENABLE_WEB) Con.println(F("          web [on|off|pass <password>] | load [reset|save]   (web page)"));
 }
 
@@ -2420,6 +2461,7 @@ void handleCommand(String line) {
   else if (cmd == "place")  placeCommand(rest);
   else if (cmd == "vehicle") vehicleCommand(rest);
   else if (cmd == "trailer") trailerCommand(rest);
+  else if (cmd == "dim")    dimCommand(rest);
   else if (cmd == "wizard") {
     wizardReq++;
     if (WS_ENABLE_GUI || webRunning()) Con.println("Setup wizard opened on the screen / web page.");
@@ -2600,6 +2642,8 @@ void guiPublish() {
   g.trailerAxles = trailerAxles;
   g.spares       = spareTyres;
   g.trailerOn    = trailerOn;
+  g.dimOn        = screenDim;
+  g.dimPct       = dimPct;
   g.wizardReq    = wizardReq;
   g.uptimeS      = millis() / 1000;
   const Limits def = Limits();
@@ -2786,7 +2830,8 @@ void setup() {
   loadLimits();
   loadRadio();
   loadVehicle();
-  applyTrailerState(false);   // trailer off or no trailer: its tyres set aside, repeater not used
+  loadDim();
+  applyTrailerState(false);  // trailer off or no trailer: its tyres set aside, repeater not used
   memset(&alarmLog, 0, sizeof(alarmLog));
   cmdCounter = (uint8_t)random(256);   // hardware RNG: a restart does not repeat the last command id
   bool haveScreen = guiBegin();   // touchscreen (false on boards without one)

@@ -9,6 +9,8 @@ static const char* MN_RADIO_MAP[] = { "BLE", "433 MHz", "Both", "" };
 static const char* const MN_RADIO_WORD[3] = { "ble", "433", "both" };
 static const char* MN_RPT_MAP[]   = { "Off", "Auto", "On", "" };
 static const char* const MN_RPT_WORD[3] = { "off", "auto", "on" };
+static const char* MN_DIM_MAP[]   = { "80 %", "60 %", "40 %", "25 %", "" };
+static const uint8_t MN_DIM_PCT[4] = { 80, 60, 40, 25 };
 
 static const char* const MN_LIM_NAME[7] = { "High pressure", "Low pressure", "Fast pressure loss",
                                             "High temperature", "Low battery", "Low signal", "Sensor lost after" };
@@ -651,7 +653,7 @@ static void wzUpdate(bool fresh) {
 // ------------------------------------------------------------------
 // Menu
 // ------------------------------------------------------------------
-enum { H_MON, H_RADIO, H_FILTER, H_RPTMODE, H_RPTRADIO, H_RPTFILTER, H_WEB, H_COUNT };
+enum { H_MON, H_RADIO, H_FILTER, H_RPTMODE, H_RPTRADIO, H_RPTFILTER, H_WEB, H_DIM, H_COUNT };
 
 static lv_obj_t* mnOverlay = nullptr;
 static lv_obj_t* mnTabs;
@@ -664,6 +666,7 @@ static lv_obj_t* mnWebRow;
 static lv_obj_t* mnWebSub;
 static lv_obj_t* mnWebSw;
 static lv_obj_t* mnWebPassBtn;
+static lv_obj_t* mnDimSeg;
 static lv_obj_t* mnAboutSub;
 // Wi-Fi password dialog
 static lv_obj_t* pwOverlay = nullptr;
@@ -707,6 +710,16 @@ static void mnRadioChanged(lv_event_t* e) {
   if (id < 0 || id > 2) return;
   guiSendf("radio %s", MN_RADIO_WORD[id]);
   mnHold[H_RADIO] = millis() + GUI_HOLD_MS;
+}
+// Dimmed brightness: choosing one also dims now, so the effect is seen straight away
+static void mnDimChanged(lv_event_t* e) {
+  int id = uiSegmentGet(e);
+  if (id < 0 || id > 3) return;
+  guiSendf("dim %u", (unsigned)MN_DIM_PCT[id]);
+  uiDimApply(true, MN_DIM_PCT[id]);
+  uint32_t until = millis() + GUI_HOLD_MS;
+  mnHold[H_DIM] = until;
+  uiDimHold = until;
 }
 static void mnRptModeChanged(lv_event_t* e) {
   int id = uiSegmentGet(e);
@@ -902,6 +915,9 @@ static void mnCreate() {
   mnWebRow = uiRow(p, "Web page (Wi-Fi)", "", &mnWebSub);
   mnWebPassBtn = uiButton(mnWebRow, "Password", 190, 60, mnWebPassClicked);
   mnWebSw = uiSwitch(mnWebRow, mnWebChanged);
+  r = uiRow(p, "Screen dimming", "Brightness when Dim (top of the main screen) is on. This board's backlight "
+                                 "is only on or off, so the picture is darkened instead.");
+  mnDimSeg = uiSegment(r, MN_DIM_MAP, 400, mnDimChanged);
   uiRow(p, "About", "", &mnAboutSub);
 
   // RF unit
@@ -1028,6 +1044,11 @@ static void mnRefresh(uint32_t now) {
   snprintf(buf, sizeof(buf), "%u tyre sensor%s monitored (max %u). Placed and named in the Sensors tab.",
            (unsigned)v.count, v.count == 1 ? "" : "s", (unsigned)WS_GUI_MAX_TYRES);
   uiSetText(mnSensSub, buf);
+  if (!uiHeld(mnHold[H_DIM], now)) {
+    int id = -1;
+    for (int k = 0; k < 4; k++) if (MN_DIM_PCT[k] == v.dimPct) id = k;
+    uiSegmentSet(mnDimSeg, id);
+  }
   uiShow(mnWebRow, v.webAvail);
   if (!uiHeld(mnHold[H_WEB], now)) uiSwitchSet(mnWebSw, v.webOn);
   if (v.webOn)

@@ -100,7 +100,9 @@ struct GuiSnapshot {
   uint8_t  trailerAxles;
   bool     spares;
   bool     trailerOn;           // car + trailer: the trailer is switched on (the slider in the header)
-  uint8_t  wizardReq;           // changes when "wizard" is typed: show the setup wizard
+  bool     dimOn;               // touchscreen dimmed (Dim in the header, "dim on|off")
+  uint8_t  dimPct;              // its brightness when dimmed, % ("dim <10-90>")
+  uint8_t  wizardReq;          // changes when "wizard" is typed: show the setup wizard
   float    lim[7];              // alarm limits, NAN = off (order: GUI_LIMIT_WORD)
   float    limDef[7];           // their defaults
   uint32_t uptimeS;
@@ -309,6 +311,11 @@ static lv_obj_t* uiPageLabel;
 static lv_obj_t* uiTrailerBox;      // "Trailer" + switch in the header (car + trailer only)
 static lv_obj_t* uiTrailerSw;
 static uint32_t  uiTrailerHold = 0; // keeps the user's choice while loop() applies it
+static lv_obj_t* uiDimBtn;          // "Dim" in the header
+static lv_obj_t* uiDimLayer;        // black veil over everything (system layer) while dimmed
+static uint32_t  uiDimHold = 0;
+static bool      uiDimOn = false;   // what is shown now
+static uint8_t   uiDimPct = 0;
 static lv_obj_t* uiStatusBox;
 static lv_obj_t* uiStatus;
 static lv_obj_t* uiArea;
@@ -1279,6 +1286,37 @@ static void uiBarUpdate(uint32_t now) {
   (void)now;
 }
 
+// ------------------------------------------------------------------
+// Night dimming. The 5B's backlight is switched by the CH422G expander (EXIO2): on or off, no
+// PWM. So the picture is darkened instead, by a black veil on the system layer (above menus and
+// pop-ups; not clickable, so taps go through to what is under it). The panel's light output goes
+// roughly with the pixel value to the power 2.2, so for a brightness p the veil lets p^(1/2.2) of
+// each pixel through: 60 % gives about the light a 60 % backlight would.
+// ------------------------------------------------------------------
+static void uiDimApply(bool on, uint8_t pct) {
+  if (pct < 10 || pct > 100) pct = 60;
+  if (on == uiDimOn && pct == uiDimPct) return;
+  uiDimOn = on;
+  uiDimPct = pct;
+  float pass = powf(pct / 100.0f, 1.0f / 2.2f);
+  lv_obj_set_style_bg_opa(uiDimLayer, (lv_opa_t)lroundf(255.0f * (1.0f - pass)), 0);
+  uiShow(uiDimLayer, on);
+  lv_obj_set_style_bg_color(uiDimBtn, lv_color_hex(on ? GUI_COL_ON : GUI_COL_BUTTON), 0);
+}
+
+// Header button: changes at once, loop() saves it
+static void uiDimClicked(lv_event_t* e) {
+  (void)e;
+  bool on = !uiDimOn;
+  uiDimApply(on, uiDimPct);
+  guiSendf("dim %s", on ? "on" : "off");
+  uiDimHold = millis() + GUI_HOLD_MS;
+}
+
+static void uiDimUpdate(uint32_t now) {
+  if (!uiHeld(uiDimHold, now)) uiDimApply(guiView.dimOn, guiView.dimPct);
+}
+
 // Menus, scan, wheel picture and setup wizard
 #include "wheelstat_gui_menu.h"
 
@@ -1395,7 +1433,7 @@ static void uiTick(lv_timer_t* tm) {
     uiRebuild();
   }
 
-  if (guiView.seq) { uiStatusUpdate(now); uiTrailerUpdate(now); }
+  if (guiView.seq) { uiStatusUpdate(now); uiTrailerUpdate(now); uiDimUpdate(now); }
   if (uiToastUntil && !uiHeld(uiToastUntil, now)) { uiShow(uiToast, false); uiToastUntil = 0; }
   for (uint8_t k = 0; k < uiTileCount; k++) uiTileUpdate(uiTiles[k], now);
   uiBarUpdate(now);
@@ -1431,7 +1469,8 @@ bool guiBegin() {
   lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
 
   // Header: name, menu button, trailer switch (car + trailer only), page buttons (only when
-  // paged), status. x: title 14, menu 176-316, trailer 326-486, pages 496-676, status 686-1016.
+  // paged), Dim, status. x: title 14, menu 176-316, trailer 326-486, pages 496-656, dim 664-724,
+  // status 732-1016.
   lv_obj_t* hdr = uiBox(scr);
   lv_obj_set_size(hdr, GUI_W, GUI_HEADER_H);
   lv_obj_set_pos(hdr, 0, 0);
@@ -1453,18 +1492,22 @@ bool guiBegin() {
   lv_obj_align(uiTrailerSw, LV_ALIGN_RIGHT_MID, 0, 0);
   lv_obj_set_ext_click_area(uiTrailerSw, 4);
   uiShow(uiTrailerBox, false);
-  uiPrev = uiButton(hdr, LV_SYMBOL_LEFT, 56, 42, uiPageButton);
+  uiPrev = uiButton(hdr, LV_SYMBOL_LEFT, 52, 42, uiPageButton);
   lv_obj_align(uiPrev, LV_ALIGN_LEFT_MID, 496, 0);
-  uiNext = uiButton(hdr, LV_SYMBOL_RIGHT, 56, 42, uiPageButton);
-  lv_obj_align(uiNext, LV_ALIGN_LEFT_MID, 620, 0);
+  uiNext = uiButton(hdr, LV_SYMBOL_RIGHT, 52, 42, uiPageButton);
+  lv_obj_align(uiNext, LV_ALIGN_LEFT_MID, 604, 0);
   uiPageLabel = uiLabel(hdr, &lv_font_montserrat_24, GUI_COL_TEXT);
-  lv_obj_set_width(uiPageLabel, 68);
+  lv_obj_set_width(uiPageLabel, 56);
   lv_obj_set_style_text_align(uiPageLabel, LV_TEXT_ALIGN_CENTER, 0);
-  lv_obj_align(uiPageLabel, LV_ALIGN_LEFT_MID, 552, 0);
+  lv_obj_align(uiPageLabel, LV_ALIGN_LEFT_MID, 548, 0);
   uiShow(uiPrev, false);
   uiShow(uiNext, false);
+  uiDimBtn = uiButton(hdr, "Dim", 60, 42, uiDimClicked);
+  lv_obj_align(uiDimBtn, LV_ALIGN_LEFT_MID, 664, 0);
+  lv_obj_set_style_pad_hor(uiDimBtn, 0, 0);
+  lv_obj_set_ext_click_area(uiDimBtn, 4);
   uiStatusBox = uiBox(hdr);
-  lv_obj_set_size(uiStatusBox, 330, 44);
+  lv_obj_set_size(uiStatusBox, 284, 44);
   lv_obj_align(uiStatusBox, LV_ALIGN_RIGHT_MID, -8, 0);
   lv_obj_set_style_bg_opa(uiStatusBox, LV_OPA_COVER, 0);
   lv_obj_set_style_bg_color(uiStatusBox, lv_color_hex(GUI_COL_HEADER), 0);
@@ -1472,7 +1515,7 @@ bool guiBegin() {
   lv_obj_add_flag(uiStatusBox, LV_OBJ_FLAG_CLICKABLE);
   lv_obj_add_event_cb(uiStatusBox, uiStatusClicked, LV_EVENT_CLICKED, nullptr);
   uiStatus = uiLabel(uiStatusBox, &lv_font_montserrat_20, GUI_COL_TEXT);
-  lv_obj_set_width(uiStatus, 314);
+  lv_obj_set_width(uiStatus, 268);
   lv_label_set_long_mode(uiStatus, LV_LABEL_LONG_DOT);
   lv_obj_set_style_text_align(uiStatus, LV_TEXT_ALIGN_RIGHT, 0);
   lv_obj_align(uiStatus, LV_ALIGN_RIGHT_MID, -8, 0);
@@ -1514,6 +1557,14 @@ bool guiBegin() {
   lv_label_set_long_mode(uiToast, LV_LABEL_LONG_WRAP);
   lv_obj_align(uiToast, LV_ALIGN_BOTTOM_MID, 0, -(GUI_BAR_H + 12));
   uiShow(uiToast, false);
+
+  // Dimming veil over everything, including menus and the toast (see uiDimApply)
+  uiDimLayer = uiBox(lv_layer_sys());
+  lv_obj_set_size(uiDimLayer, GUI_W, GUI_H);
+  lv_obj_set_pos(uiDimLayer, 0, 0);
+  lv_obj_set_style_bg_color(uiDimLayer, lv_color_hex(0x000000), 0);
+  lv_obj_clear_flag(uiDimLayer, LV_OBJ_FLAG_CLICKABLE);
+  uiShow(uiDimLayer, false);
 
   lv_timer_create(uiTick, GUI_TICK_MS, nullptr);
   lvgl_port_unlock();
