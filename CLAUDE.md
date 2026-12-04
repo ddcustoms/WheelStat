@@ -83,7 +83,8 @@ Done:
     - Tile width scales; `GUI_MAX_COLS` = 6 at 1024 px (minimum 150 px tiles).
     - More columns than that go on pages (< > in the header). A vehicle is kept on one page when it fits.
   - Colours: light grey background, black = OK, amber = stale (not heard for `STALE_MS`, or never decoded), red = alarm. An alarm tile also gets a thick red border and a pink fill.
-  - Alarm bar along the bottom: shows the newest unacknowledged alarm in full. Tapping it sends `ack <idx> <alarm>` and hides that alarm straight away, waiting up to 5 s for the next snapshot to confirm. With no new alarms it shows "All tyres OK" or "N acknowledged, still active".
+  - Alarm bar along the bottom: shows the newest unacknowledged alarm in full. With no new alarms it shows "All tyres OK" or "N acknowledged, still active".
+  - Tapping the bar (2026-12-04, user request) opens the active alarm list (`alOpen` in `wheelstat_gui.h`, `alOpen` on the web page): every active alarm of tyres not set aside, newest first, scrolling, max 40 rows. Tapping an unacknowledged row sends `ack <idx> <alarm>` and marks it pending (shown acknowledged straight away, up to 5 s for the snapshot to confirm). "Acknowledge all" sends plain `ack` (also acknowledges the unit fault). Rebuilt only when the set of key+alarm changes, so the scroll position is kept; ages and states update in place.
   - Close-up window (tap a tile, or opens itself on a new unacknowledged alarm, switching page if needed):
     - Shows pressure (psi and bar), temperature, battery, RSSI, last heard and path, sensor family and key.
     - Shows every active alarm with its detail and when it was raised.

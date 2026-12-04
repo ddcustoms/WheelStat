@@ -330,9 +330,6 @@ static uint32_t uiStatusAckUntil = 0;   // status box tapped: stop flashing whil
 static uint32_t uiNoteSeq = 0;
 static uint32_t uiToastUntil = 0;
 
-// Alarm bar: which alarm it shows (tap = acknowledge that one)
-static int8_t   uiBarTyre = -1;
-static uint8_t  uiBarBit  = 0;
 // Taps not yet confirmed by a snapshot, per tyre key
 static char     uiPendKey[WS_GUI_MAX_TYRES][WS_GUI_KEY_LEN];
 static uint8_t  uiPendMask[WS_GUI_MAX_TYRES];
@@ -1073,14 +1070,170 @@ static void uiTileUpdate(UiTile& u, uint32_t now) {
 }
 
 // ------------------------------------------------------------------
-// Alarm bar
+// Active alarm list (tap the alarm bar): every active alarm, newest first, in a scrolling list.
+// Tapping one acknowledges it; "Acknowledge all" sends a plain "ack".
+// ------------------------------------------------------------------
+static const uint8_t AL_MAX_ROWS = 40;
+struct AlItem { int8_t ti; uint8_t bit; uint32_t at; };
+
+static lv_obj_t* alOverlay = nullptr;
+static lv_obj_t* alList;
+static lv_obj_t* alAckAll;
+static lv_obj_t* alTitle[AL_MAX_ROWS];
+static lv_obj_t* alSub[AL_MAX_ROWS];
+static lv_obj_t* alTag[AL_MAX_ROWS];
+static char      alKey[AL_MAX_ROWS][WS_GUI_KEY_LEN];
+static uint8_t   alBit[AL_MAX_ROWS];
+static uint8_t   alCount = 0;
+static uint32_t  alSig = 0;
+
+static void alRefresh(uint32_t now);
+
+// Active alarms of the tyres on show (not a trailer that is off), newest first
+static uint8_t alCollect(AlItem* out) {
+  uint8_t n = 0;
+  for (uint8_t i = 0; i < guiView.count; i++) {
+    const GuiTyre& t = guiView.t[i];
+    if (t.parked) continue;
+    for (uint8_t b = 0; b < 8 && n < AL_MAX_ROWS; b++)
+      if (t.alarms & (1 << b)) out[n++] = { (int8_t)i, (uint8_t)(1 << b), t.alarmAt[b] };
+  }
+  for (uint8_t a = 1; a < n; a++) {             // insertion sort: few rows
+    AlItem x = out[a];
+    int b = a - 1;
+    while (b >= 0 && (int32_t)(x.at - out[b].at) > 0) { out[b + 1] = out[b]; b--; }
+    out[b + 1] = x;
+  }
+  return n;
+}
+
+static void alClose(lv_event_t* e) { (void)e; if (alOverlay) uiShow(alOverlay, false); }
+
+static void alRowClicked(lv_event_t* e) {
+  int k = (int)(intptr_t)lv_event_get_user_data(e);
+  if (k < 0 || k >= alCount) return;
+  int i = uiFindTyre(alKey[k]);
+  if (i < 0) return;
+  const GuiTyre& t = guiView.t[i];
+  if (!(uiOpenAlarms(t) & alBit[k])) return;    // already acknowledged
+  guiSendf("ack %u %s", (unsigned)t.idx, GUI_ALARM_WORD[uiBitIndex(alBit[k])]);
+  uiMarkPending(t.key, alBit[k]);               // shown as acknowledged straight away; loop() confirms
+  alRefresh(millis());
+}
+
+static void alAckAllClicked(lv_event_t* e) {
+  (void)e;
+  guiSendCommand("ack");                        // every alarm, and an RF unit / repeater fault
+  for (uint8_t i = 0; i < guiView.count; i++) {
+    uint8_t m = uiOpenAlarms(guiView.t[i]);
+    if (m && !guiView.t[i].parked) uiMarkPending(guiView.t[i].key, m);
+  }
+  if (guiView.statusFlash) uiStatusAckUntil = millis() + GUI_ACK_WAIT_MS;
+  alRefresh(millis());
+}
+
+static void alCreate() {
+  alOverlay = uiOverlay(LV_SYMBOL_WARNING " Active alarms", nullptr, alClose);
+  lv_obj_t* hdr = lv_obj_get_child(alOverlay, 0);
+  alAckAll = uiButton(hdr, LV_SYMBOL_OK " Acknowledge all", 300, 48, alAckAllClicked);
+  lv_obj_set_style_bg_color(alAckAll, lv_color_hex(GUI_COL_ALARM), 0);
+  lv_obj_align(alAckAll, LV_ALIGN_RIGHT_MID, -180, 0);
+  alList = uiBox(alOverlay);
+  lv_obj_set_pos(alList, 0, GUI_HEADER_H + 8);
+  lv_obj_set_size(alList, GUI_W, GUI_OVL_H - GUI_HEADER_H - 8);
+  lv_obj_set_style_pad_all(alList, 12, 0);
+  lv_obj_set_style_pad_row(alList, 10, 0);
+  lv_obj_set_flex_flow(alList, LV_FLEX_FLOW_COLUMN);
+  lv_obj_add_flag(alList, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_set_scroll_dir(alList, LV_DIR_VER);
+  lv_obj_set_scrollbar_mode(alList, LV_SCROLLBAR_MODE_AUTO);
+  lv_obj_set_style_bg_color(alList, lv_color_hex(GUI_COL_BUTTON), LV_PART_SCROLLBAR);   // uiBox dropped the theme's
+  lv_obj_set_style_bg_opa(alList, LV_OPA_60, LV_PART_SCROLLBAR);
+  lv_obj_set_style_width(alList, 8, LV_PART_SCROLLBAR);
+  lv_obj_set_style_radius(alList, 4, LV_PART_SCROLLBAR);
+}
+
+static void alBuild(const AlItem* it, uint8_t n) {
+  lv_obj_clean(alList);
+  lv_obj_scroll_to_y(alList, 0, LV_ANIM_OFF);
+  alCount = 0;
+  if (!n) {
+    lv_obj_t* l = uiLabel(alList, &lv_font_montserrat_24, GUI_COL_DIM);
+    lv_label_set_text(l, "No active alarms.");
+    return;
+  }
+  for (uint8_t k = 0; k < n; k++) {
+    const GuiTyre& t = guiView.t[it[k].ti];
+    char title[80];
+    snprintf(title, sizeof(title), "%s - %s", t.title, GUI_ALARM_NAME[uiBitIndex(it[k].bit)]);
+    lv_obj_t* r = uiRow(alList, title, "", &alSub[k]);
+    alTitle[k] = lv_obj_get_child(lv_obj_get_child(r, 0), 0);
+    lv_obj_set_width(alTitle[k], lv_pct(100));
+    lv_label_set_long_mode(alTitle[k], LV_LABEL_LONG_DOT);
+    lv_obj_add_flag(r, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(r, alRowClicked, LV_EVENT_CLICKED, (void*)(intptr_t)k);
+    alTag[k] = uiLabel(r, &lv_font_montserrat_20, GUI_COL_ALARM);
+    lv_obj_set_width(alTag[k], 230);
+    lv_obj_set_style_text_align(alTag[k], LV_TEXT_ALIGN_RIGHT, 0);
+    strlcpy(alKey[k], t.key, WS_GUI_KEY_LEN);
+    alBit[k] = it[k].bit;
+    alCount++;
+  }
+}
+
+// Rebuilt only when the set of alarms changes (so the list keeps its scroll position);
+// the ages and acknowledged states are updated in place
+static void alRefresh(uint32_t now) {
+  static AlItem it[AL_MAX_ROWS];
+  uint8_t n = alCollect(it);
+  uint32_t h = 2166136261u;   // FNV-1a over the keys and alarm bits, in order
+  auto mix = [&h](uint8_t b) { h = (h ^ b) * 16777619u; };
+  mix(n);
+  for (uint8_t k = 0; k < n; k++) {
+    for (const char* c = guiView.t[it[k].ti].key; *c; c++) mix((uint8_t)*c);
+    mix(it[k].bit);
+  }
+  if (h != alSig) { alSig = h; alBuild(it, n); }
+
+  bool anyOpen = false;
+  for (uint8_t k = 0; k < alCount; k++) {
+    int i = uiFindTyre(alKey[k]);
+    if (i < 0) continue;
+    const GuiTyre& t = guiView.t[i];
+    uint8_t b = uiBitIndex(alBit[k]);
+    bool open = (uiOpenAlarms(t) & alBit[k]) != 0;
+    anyOpen = anyOpen || open;
+    char age[24], s[120];
+    uiAge(age, sizeof(age), now - t.alarmAt[b]);
+    snprintf(s, sizeof(s), "%s.  Raised %s.", t.alarmText[b], age);
+    uiSetText(alSub[k], s);
+    uiSetText(alTag[k], open ? "Tap to acknowledge" : LV_SYMBOL_OK " Acknowledged");
+    lv_obj_set_style_text_color(alTag[k], lv_color_hex(open ? GUI_COL_ALARM : GUI_COL_DIM), 0);
+    lv_obj_set_style_text_color(alTitle[k], lv_color_hex(open ? GUI_COL_ALARM : GUI_COL_TEXT), 0);
+  }
+  uiShow(alAckAll, anyOpen);
+}
+
+static void alOpen() {
+  if (!alOverlay) alCreate();
+  alSig = 0;                                    // rebuilt from the top
+  alRefresh(millis());
+  uiShow(alOverlay, true);
+  lv_obj_move_foreground(alOverlay);
+}
+
+static void alUpdate(uint32_t now) {
+  if (alOverlay && !lv_obj_has_flag(alOverlay, LV_OBJ_FLAG_HIDDEN)) alRefresh(now);
+}
+
+// ------------------------------------------------------------------
+// Alarm bar: tap it for the list of active alarms
 // ------------------------------------------------------------------
 static void uiBarClicked(lv_event_t* e) {
   (void)e;
-  if (uiBarTyre < 0 || uiBarTyre >= guiView.count || !uiBarBit) return;
-  const GuiTyre& t = guiView.t[uiBarTyre];
-  guiSendf("ack %u %s", (unsigned)t.idx, GUI_ALARM_WORD[uiBitIndex(uiBarBit)]);
-  uiMarkPending(t.key, uiBarBit);    // hide it straight away; loop() confirms within a scan window or two
+  for (uint8_t i = 0; i < guiView.count; i++) {
+    if (guiView.t[i].alarms && !guiView.t[i].parked) { alOpen(); return; }
+  }
 }
 
 // Shows the newest alarm not yet acknowledged; alarms that cleared are gone from the snapshot,
@@ -1101,22 +1254,20 @@ static void uiBarUpdate(uint32_t now) {
       if (best < 0 || (int32_t)(t.alarmAt[b] - bestAt) > 0) { best = i; bestBit = (uint8_t)(1 << b); bestAt = t.alarmAt[b]; }
     }
   }
-  uiBarTyre = (int8_t)best;
-  uiBarBit  = bestBit;
 
   char buf[200];
   uint32_t col = GUI_COL_TEXT;
   if (best >= 0) {
     const GuiTyre& t = guiView.t[best];
     uint8_t b = uiBitIndex(bestBit);
-    if (open > 1) snprintf(buf, sizeof(buf), "%s: %s - %s   (+%d more, tap to acknowledge)", t.title, GUI_ALARM_NAME[b], t.alarmText[b], open - 1);
-    else          snprintf(buf, sizeof(buf), "%s: %s - %s   (tap to acknowledge)", t.title, GUI_ALARM_NAME[b], t.alarmText[b]);
+    if (open > 1) snprintf(buf, sizeof(buf), "%s: %s - %s   (+%d more, tap for the list)", t.title, GUI_ALARM_NAME[b], t.alarmText[b], open - 1);
+    else          snprintf(buf, sizeof(buf), "%s: %s - %s   (tap for the list)", t.title, GUI_ALARM_NAME[b], t.alarmText[b]);
     col = GUI_COL_ALARM;
   } else if (!guiView.monitoring) {
     strlcpy(buf, "Monitoring is OFF - alarms are not being checked", sizeof(buf));
     col = GUI_COL_STALE;
   } else if (active) {
-    snprintf(buf, sizeof(buf), "No new alarms   (%d acknowledged, still active)", active);
+    snprintf(buf, sizeof(buf), "No new alarms   (%d acknowledged, still active - tap to see them)", active);
   } else if (guiView.count) {
     strlcpy(buf, "All tyres OK", sizeof(buf));
   } else {
@@ -1248,6 +1399,7 @@ static void uiTick(lv_timer_t* tm) {
   if (uiToastUntil && !uiHeld(uiToastUntil, now)) { uiShow(uiToast, false); uiToastUntil = 0; }
   for (uint8_t k = 0; k < uiTileCount; k++) uiTileUpdate(uiTiles[k], now);
   uiBarUpdate(now);
+  alUpdate(now);
   uiPopUpdate(now);
   mnUpdate(now, fresh, freshLog);
 }
@@ -1335,7 +1487,7 @@ bool guiBegin() {
                              "then tap a sensor in the list and the wheel it is on.");
   lv_obj_align(uiEmpty, LV_ALIGN_CENTER, 0, -10);
 
-  // Alarm bar along the bottom: tap to acknowledge the alarm shown
+  // Alarm bar along the bottom: tap it for the list of active alarms
   uiBar = uiBox(scr);
   lv_obj_set_size(uiBar, GUI_W, GUI_BAR_H);
   lv_obj_set_pos(uiBar, 0, GUI_H - GUI_BAR_H);

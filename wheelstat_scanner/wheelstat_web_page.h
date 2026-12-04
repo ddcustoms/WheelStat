@@ -261,21 +261,50 @@ $('nextB').onclick=()=>{if(pages.length<2)return;page=(page+1)%pages.length;rend
 addEventListener('resize',()=>{if(S)render();});
 
 // ---------------------------------------------------------------- alarm bar
-let barI=-1,barBit=0;
 function barUpd(){
   let best=-1,bit=0,at=0,open=0,active=0;
   S.t.forEach((t,i)=>{if(t.pk)return;for(let b=0;b<8;b++)if(t.al&(1<<b))active++;
     const m=openAl(t);for(let b=0;b<8;b++){if(!(m&(1<<b)))continue;open++;if(best<0||((t.at[b]-at)|0)>0){best=i;bit=1<<b;at=t.at[b];}}});
-  barI=best;barBit=bit;
   let s='',col='#000';
   if(best>=0){const t=S.t[best],b=bidx(bit);
-    s=t.ti+': '+ALN[b]+' - '+t.tx[b]+(open>1?'   (+'+(open-1)+' more, tap to acknowledge)':'   (tap to acknowledge)');col='#d00000';}
+    s=t.ti+': '+ALN[b]+' - '+t.tx[b]+(open>1?'   (+'+(open-1)+' more, tap for the list)':'   (tap for the list)');col='#d00000';}
   else if(!S.mon){s='Monitoring is OFF - alarms are not being checked';col='#c87800';}
-  else if(active)s='No new alarms   ('+active+' acknowledged, still active)';
+  else if(active)s='No new alarms   ('+active+' acknowledged, still active - tap to see them)';
   else if(S.t.length)s='All tyres OK';
   T($('barT'),s);$('barT').style.color=col;$('bar').style.borderTopColor=best>=0?'#d00000':'#bdbdbd';
 }
-$('bar').onclick=()=>{if(barI<0||!barBit||!S.t[barI])return;const t=S.t[barI];send('ack '+t.i+' '+ALW[bidx(barBit)]);markPend(t.k,barBit);barUpd();};
+$('bar').onclick=()=>{if(S&&S.t.some(t=>!t.pk&&t.al))alOpen();};
+
+// ---------------------------------------------------------------- active alarm list (tap the alarm bar)
+// Every active alarm, newest first; tap one to acknowledge it. Rebuilt only when the set of alarms
+// changes (so it keeps its scroll position); ages and acknowledged states are updated in place.
+let al=null,alSig='';
+function alItems(){const L=[];S.t.forEach(t=>{if(t.pk)return;for(let b=0;b<8;b++)if(t.al&(1<<b))L.push({t,bit:1<<b,at:t.at[b]});});
+  L.sort((a,b)=>(b.at-a.at)|0);return L;}
+function alOpen(){
+  if(!al){al=full('Active alarms',()=>show(al,false));
+    al.all=B('Acknowledge all','red',()=>{send('ack');S.t.forEach(t=>{const m=openAl(t);if(m&&!t.pk)markPend(t.k,m);});
+      if(S.sf)statAckUntil=Date.now()+ACKWAIT;alUpd();barUpd();});
+    al.h.insertBefore(al.all,al.h.lastChild);   // before Close
+    al.list=E('div','fbody',null,al);}
+  alSig=null;front(al);alUpd();al.list.scrollTop=0;
+}
+function alUpd(){
+  if(!al||!vis(al)||!S)return;
+  const L=alItems(),sg=L.map(x=>x.t.k+'/'+x.bit).join(',');
+  if(sg!==alSig){alSig=sg;const box=al.list;box.textContent='';al.rows=[];
+    if(!L.length)E('div','note','No active alarms.',box);
+    for(const x of L){const r=row(box,x.t.ti+' - '+ALN[bidx(x.bit)],'');r.classList.add('click');
+      r.tag=E('div','tag',null,r);r.k=x.t.k;r.bit=x.bit;
+      r.onclick=()=>{const i=findT(r.k);if(i<0)return;const t=S.t[i];if(!(openAl(t)&r.bit))return;
+        send('ack '+t.i+' '+ALW[bidx(r.bit)]);markPend(t.k,r.bit);alUpd();barUpd();};
+      al.rows.push(r);}}
+  let any=false;
+  for(const r of al.rows){const i=findT(r.k);if(i<0)continue;const t=S.t[i],b=bidx(r.bit),open=(openAl(t)&r.bit)!=0;any=any||open;
+    T(r.s,t.tx[b]+'.  Raised '+ageTxt(ago(t.at[b]))+'.');T(r.tag,open?'Tap to acknowledge':'Acknowledged');
+    r.tag.style.color=open?'#d00000':'#555';r.querySelector('.t1').style.color=open?'#d00000':'#000';}
+  show(al.all,any);
+}
 
 // ---------------------------------------------------------------- header status (flashes on an RF unit / repeater fault)
 let statAckUntil=0;
@@ -728,7 +757,7 @@ function tick(){
   if(toastUntil&&Date.now()>toastUntil){show($('toast'),false);toastUntil=0;}
   if(!S)return;
   for(const u of tiles)tileUpd(u);
-  barUpd();popUpd();mnTick();scTick(false);
+  barUpd();alUpd();popUpd();mnTick();scTick(false);
 }
 async function poll(){
   try{const r=await fetch('/api/s',{cache:'no-store'});if(!r.ok)throw 0;onSnap(await r.json());}

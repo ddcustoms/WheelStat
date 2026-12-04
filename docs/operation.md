@@ -97,10 +97,12 @@ Alarms have a small hysteresis: they clear only once the value is back past the 
 **When an alarm is raised:**
 
 - The **close-up pops up** with a large red banner. The banner names the alarm, the tyre, the value and how long ago it started. If needed, the screen switches to the page that tyre is on.
-- The **alarm bar** along the bottom shows the newest unacknowledged alarm.
+- The **alarm bar** along the bottom shows the newest unacknowledged alarm, and how many more there are.
 - The tyre's tile turns red.
 
-**Acknowledging:** tap **Acknowledge** in the pop-up, or tap the alarm bar. An acknowledged alarm stays on the tile while it is still active, but stops demanding attention. If the same alarm clears and comes back, it needs a new acknowledgement. Until it is acknowledged, a "sensor lost" alarm repeats every 60 seconds.
+**The alarm list:** tap the alarm bar to open a list of every active alarm, newest first. Each row shows the tyre, the alarm, the value and how long ago it started. Scroll it if it is long. Alarms not yet acknowledged are red with **Tap to acknowledge**: tap the row to acknowledge that one alarm. **Acknowledge all** acknowledges every alarm at once, including a flashing RF unit or repeater fault. Alarms already acknowledged stay in the list (in black, marked **Acknowledged**) until they clear. **Close** returns to the tyres.
+
+**Acknowledging:** tap a row in the alarm list, **Acknowledge all**, or **Acknowledge** in the pop-up (which acknowledges every alarm of that tyre). An acknowledged alarm stays on the tile while it is still active, but stops demanding attention. If the same alarm clears and comes back, it needs a new acknowledgement. Until it is acknowledged, a "sensor lost" alarm repeats every 60 seconds.
 
 **When the tyre returns to normal:**
 - the pop-up closes by itself;
