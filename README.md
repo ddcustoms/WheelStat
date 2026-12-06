@@ -147,13 +147,7 @@ WheelStat is in **beta**. What works today:
 | 433 MHz sensors | Receiver works and shows raw frames; no sensor decoder yet |
 | Dedicated power supply | In development |
 
-Branches:
-
-| Branch | Contents |
-|---|---|
-| `main` | The current version: touchscreen display, web page, RF unit over RS485, and everything described here |
-| `main-wh` | Where the web page was developed; now merged into `main` |
-| `main-gui` | Where the touchscreen version was developed; now merged into `main` |
+Everything is on the `main` branch: touchscreen display, web page, RF unit over RS485, and everything described here.
 
 ## Repository layout
 
