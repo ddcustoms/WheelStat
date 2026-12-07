@@ -1,7 +1,8 @@
 # Flashing
 
-How to build the WheelStat sketches and upload them to each unit, using either the Arduino IDE or the command line.
+How to build the WheelStat sketches and upload them to each unit, using either the Arduino IDE or the command line. If your hardware matches the standard build exactly, you can instead [flash a prebuilt release](#flashing-a-prebuilt-release-no-compiling) without installing anything to compile.
 
+- [Flashing a prebuilt release (no compiling)](#flashing-a-prebuilt-release-no-compiling)
 - [1. Install the toolchain](#1-install-the-toolchain)
 - [2. Install the libraries](#2-install-the-libraries)
 - [3. Get the code](#3-get-the-code)
@@ -13,6 +14,81 @@ How to build the WheelStat sketches and upload them to each unit, using either t
 
 > [!IMPORTANT]
 > **Flash all units from the same version of the code.** The display unit, RF unit and repeater share a protocol version (currently **v6**) and ignore packets from a different version. After an update, re-flash all three.
+
+## Flashing a prebuilt release (no compiling)
+
+Each [GitHub release](https://github.com/ddcustoms/WheelStat/releases) has ready-built firmware files for the standard hardware. You flash them with a web page or with Espressif's `esptool`, without the Arduino IDE or any libraries.
+
+> [!WARNING]
+> **Prebuilt firmware only works if your hardware matches the documentation exactly.** The board type, flash size, pins and build options are fixed when the firmware is built, and you can't change them afterwards. Before flashing, check that:
+> - the display unit is a **Waveshare ESP32-S3-Touch-LCD-5B**;
+> - the RF unit and the repeater are **ESP32 dev boards (ESP32-WROOM-32, 4 MB flash)**;
+> - the RS485 module and the CC1101 are wired to **exactly the pins in the [Hardware guide](hardware.md)**.
+>
+> If anything differs, build from source with your changes instead (steps 1 to 5 below). This includes another board, a XIAO ESP32-C3, or other pins. Firmware that doesn't match its hardware may start up and still not work: for example, the display unit can't reach the RF unit, the CC1101 isn't found, or the screen stays dark.
+
+### Which file
+
+Each unit has two files. The **full** image is a complete install. The **app** image only replaces the program.
+
+| File | Unit | Board | Flash at |
+|---|---|---|---|
+| `wheelstat-<version>-display-s3-full.bin` | Display unit | Waveshare ESP32-S3-Touch-LCD-5B | `0x0` |
+| `wheelstat-<version>-display-s3-app.bin` | Display unit | Waveshare ESP32-S3-Touch-LCD-5B | `0x10000` |
+| `wheelstat-<version>-rfunit-esp32-full.bin` | RF unit | ESP32 dev board | `0x0` |
+| `wheelstat-<version>-rfunit-esp32-app.bin` | RF unit | ESP32 dev board | `0x10000` |
+| `wheelstat-<version>-repeater-esp32-full.bin` | Repeater | ESP32 dev board | `0x0` |
+| `wheelstat-<version>-repeater-esp32-app.bin` | Repeater | ESP32 dev board | `0x10000` |
+| `wheelstat-<version>-display-esp32-full.bin` | Display unit without a screen (serial console and web page; own BLE radio and optional CC1101) | ESP32 dev board | `0x0` |
+| `wheelstat-<version>-display-esp32-app.bin` | Same | ESP32 dev board | `0x10000` |
+
+- **Full image, at `0x0`:** for a new board, or a board that ran something else. It contains the bootloader, the partition table and the program. **It erases all saved WheelStat settings**: sensors, names, wheel positions, alarm limits, radio choices and pairing.
+- **App image, at `0x10000`:** for updating a unit that already runs WheelStat. **It keeps the saved settings.**
+
+The prebuilt firmware includes 433 MHz support and, on the display unit, the [web page](web.md).
+- 433 MHz stays off until you choose it under the radio settings.
+- The web page starts switched off on the touchscreen display unit. On the version without a screen it starts switched on. The emulator is not included, because each emulator board needs its own `SENSOR_ID`. Build it from source.
+
+`SHA256SUMS.txt` in the release lists a checksum for each file. To check a download in PowerShell, run `Get-FileHash <file> -Algorithm SHA256` and compare the result with that list.
+
+### Put the board in download mode
+
+Connect the board by USB. Most boards enter download mode by themselves. If flashing can't connect:
+- **ESP32 dev boards:** hold **BOOT** while flashing starts, and release it once writing begins.
+- **Waveshare S3:** hold **BOOT**, tap **RESET**, then release **BOOT**. The COM port number may change.
+
+### Option A: in the browser
+
+This needs Chrome or Edge on a computer, because Firefox and Safari don't support Web Serial.
+
+1. Open Espressif's web flasher, [espressif.github.io/esptool-js](https://espressif.github.io/esptool-js/).
+2. Set **Baudrate** to 921600, or to 115200 if flashing fails. Click **Connect** and pick the board's port.
+3. Under **Flash Address**, enter `0x0` for a full image or `0x10000` for an app image. Then choose the `.bin` file.
+4. Click **Program** and wait until it finishes.
+5. Press **RESET**, or unplug the board and plug it back in.
+
+### Option B: esptool on the command line
+
+Install `esptool` with `pip install esptool` (Python 3), or download `esptool.exe` from [Espressif's esptool releases](https://github.com/espressif/esptool/releases). The Arduino IDE also has a copy in `%LOCALAPPDATA%\Arduino15\packages\esp32\tools\esptool_py\`. In the commands below, replace `COM5` with your board's port and `<version>` with the release's version, for example `v0.1.0`.
+
+Full image (new board, erases the settings):
+
+```powershell
+esptool --port COM5 --baud 921600 write-flash 0x0 wheelstat-<version>-display-s3-full.bin
+```
+
+App image (update, keeps the settings):
+
+```powershell
+esptool --port COM5 --baud 921600 write-flash 0x10000 wheelstat-<version>-display-s3-app.bin
+```
+
+esptool finds the chip type by itself. Versions before 5 spell the command `write_flash`.
+
+### After flashing
+
+- Flash **every** unit from the same release: the display unit, the RF unit and the repeater must use the same protocol version.
+- Then [check each unit](#6-check-each-unit). To watch the serial console without the IDE, use any serial terminal at 115 200 baud. For example, the Arduino IDE's Serial Monitor or PuTTY.
 
 ## 1. Install the toolchain
 

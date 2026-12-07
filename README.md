@@ -113,6 +113,8 @@ For the full list and the wiring:
 
    See [Flashing](docs/flashing.md).
 4. **Flash the units** with the board settings given in [Flashing](docs/flashing.md#board-settings). Flash all three from the same version of the code, because the units must speak the same protocol version.
+
+   **No compiling:** if your boards and wiring match the documentation exactly, flash the ready-built `.bin` files from the [latest release](https://github.com/ddcustoms/WheelStat/releases) instead of steps 3 and 4. You can do that from a web browser. See [Flashing a prebuilt release](docs/flashing.md#flashing-a-prebuilt-release-no-compiling).
 5. **Power up the display unit.** The setup wizard opens: pick your vehicle, pair the repeater, choose the radios and scan for sensors. Then tap each sensor and tap the wheel it is fitted to.
 
 The [Operating guide](docs/operation.md) covers daily use, alarms, the menus and the serial commands.
