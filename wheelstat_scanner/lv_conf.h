@@ -60,10 +60,25 @@
     #endif
 
 #else       /*LV_MEM_CUSTOM*/
+    /* WheelStat: on-chip RAM first, PSRAM only when on-chip RAM runs low (lvgl_v8_port.cpp). Plain
+     * malloc puts anything over 4 KB in PSRAM, and that PSRAM traffic during drawing starves the RGB
+     * panel's refresh (flickering lines). The functions are declared here for LVGL's C files. */
     #define LV_MEM_CUSTOM_INCLUDE <stdlib.h>   /*Header for the dynamic memory function*/
-    #define LV_MEM_CUSTOM_ALLOC   malloc
-    #define LV_MEM_CUSTOM_FREE    free
-    #define LV_MEM_CUSTOM_REALLOC realloc
+    #define LV_MEM_CUSTOM_ALLOC   ws_lv_malloc
+    #define LV_MEM_CUSTOM_FREE    ws_lv_free
+    #define LV_MEM_CUSTOM_REALLOC ws_lv_realloc
+    #if !defined(__ASSEMBLY__)
+        #include <stddef.h>
+        #ifdef __cplusplus
+        extern "C" {
+        #endif
+        void * ws_lv_malloc(size_t size);
+        void   ws_lv_free(void * p);
+        void * ws_lv_realloc(void * p, size_t size);
+        #ifdef __cplusplus
+        }
+        #endif
+    #endif
 #endif     /*LV_MEM_CUSTOM*/
 
 /*Number of the intermediate memory buffer used during rendering and other internal processing mechanisms.

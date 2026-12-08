@@ -27,6 +27,87 @@ static TaskHandle_t lvgl_task_handle = nullptr;
 static esp_timer_handle_t lvgl_tick_timer = NULL;
 static void *lvgl_buf[LVGL_PORT_BUFFER_NUM_MAX] = {};
 
+// ------------------------------------------------------------------
+// WheelStat: LVGL's memory (LV_MEM_CUSTOM_ALLOC in lv_conf.h), on-chip RAM first.
+// Plain malloc puts every block over 4 KB in PSRAM (CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL), and LVGL
+// reading and writing PSRAM while it draws competes with the RGB panel's refresh, which streams the
+// whole frame from PSRAM: the refresh falls behind and shows flickering lines. On chip while more
+// than WS_LV_ONCHIP_RESERVE stays free for Wi-Fi (it allocates receive buffers while running), PSRAM
+// after that. Called with the LVGL lock held, so the counters need no lock of their own.
+// ------------------------------------------------------------------
+#include "esp_heap_caps.h"
+#include "esp_memory_utils.h"
+#include <string.h>
+
+#define WS_LV_ONCHIP_RESERVE (48 * 1024)
+
+static volatile uint32_t ws_lv_onchip = 0, ws_lv_psram = 0, ws_lv_psram_peak = 0;
+
+static void ws_lv_count(void *p, bool add)
+{
+    if (p == nullptr) {
+        return;
+    }
+    uint32_t n = (uint32_t)heap_caps_get_allocated_size(p);
+    if (esp_ptr_external_ram(p)) {
+        ws_lv_psram = add ? ws_lv_psram + n : ws_lv_psram - n;
+        if (ws_lv_psram > ws_lv_psram_peak) {
+            ws_lv_psram_peak = ws_lv_psram;
+        }
+    } else {
+        ws_lv_onchip = add ? ws_lv_onchip + n : ws_lv_onchip - n;
+    }
+}
+
+extern "C" void *ws_lv_malloc(size_t size)
+{
+    void *p = nullptr;
+    if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) > size + WS_LV_ONCHIP_RESERVE) {
+        p = heap_caps_malloc(size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    }
+    if (p == nullptr) {
+        p = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
+    if (p == nullptr) {
+        p = heap_caps_malloc(size, MALLOC_CAP_8BIT);   // last resort: any RAM
+    }
+    ws_lv_count(p, true);
+    return p;
+}
+
+extern "C" void ws_lv_free(void *p)
+{
+    ws_lv_count(p, false);
+    heap_caps_free(p);
+}
+
+extern "C" void *ws_lv_realloc(void *p, size_t size)
+{
+    if (p == nullptr) {
+        return ws_lv_malloc(size);
+    }
+    if (size == 0) {
+        ws_lv_free(p);
+        return nullptr;
+    }
+    // A new block chosen the same way, rather than realloc(), which keeps a PSRAM block in PSRAM
+    void *q = ws_lv_malloc(size);
+    if (q == nullptr) {
+        return nullptr;
+    }
+    size_t old = heap_caps_get_allocated_size(p);
+    memcpy(q, p, (old < size) ? old : size);
+    ws_lv_free(p);
+    return q;
+}
+
+void ws_lv_mem_stats(uint32_t *onchip, uint32_t *psram, uint32_t *psram_peak)
+{
+    *onchip = ws_lv_onchip;
+    *psram = ws_lv_psram;
+    *psram_peak = ws_lv_psram_peak;
+}
+
 #if LVGL_PORT_ROTATION_DEGREE != 0
 static void *get_next_frame_buffer(LCD *lcd)
 {

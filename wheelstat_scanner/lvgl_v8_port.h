@@ -40,7 +40,9 @@
 #define LVGL_PORT_BUFFER_MALLOC_CAPS            (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)       // Allocate LVGL buffer in SRAM
 // #define LVGL_PORT_BUFFER_MALLOC_CAPS            (MALLOC_CAP_SPIRAM)      // Allocate LVGL buffer in PSRAM
 #define LVGL_PORT_BUFFER_SIZE_HEIGHT            (20)
-#define LVGL_PORT_BUFFER_NUM                    (2)
+// WheelStat: 1, was 2. The RGB flush is a memcpy that has finished when drawBitmap() returns, so
+// LVGL never draws into a second buffer while the first is sent: it only cost 40 KB of on-chip RAM.
+#define LVGL_PORT_BUFFER_NUM                    (1)
 
 /**
  * LVGL timer handle task related parameters, can be adjusted by users
@@ -169,6 +171,12 @@ bool lvgl_port_lock(int timeout_ms);
  * @return true if success, otherwise false
  */
 bool lvgl_port_unlock(void);
+
+/**
+ * WheelStat: memory LVGL holds now, on chip and in PSRAM, and the most it ever held in PSRAM
+ * (ws_lv_malloc in lvgl_v8_port.cpp puts it on chip first).
+ */
+void ws_lv_mem_stats(uint32_t *onchip, uint32_t *psram, uint32_t *psram_peak);
 
 #ifdef __cplusplus
 }

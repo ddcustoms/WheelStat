@@ -60,8 +60,10 @@ static bool              webEnabled    = true;      // saved setting
 static volatile bool     webApUp       = false;
 
 // Snapshot: written by loop() (webShared), copied by the web task per request (webView)
-static GuiSnapshot       webShared, webView;
-static GuiLog            webLogShared, webLogView;
+static GuiSnapshot&      webShared    = wsBigBuffer<GuiSnapshot>();   // PSRAM when there is some (wheelstat_gui.h)
+static GuiSnapshot&      webView      = wsBigBuffer<GuiSnapshot>();
+static GuiLog&           webLogShared = wsBigBuffer<GuiLog>();
+static GuiLog&           webLogView   = wsBigBuffer<GuiLog>();
 static bool              webHaveSnap   = false;
 static volatile uint8_t  webClients    = 0;
 

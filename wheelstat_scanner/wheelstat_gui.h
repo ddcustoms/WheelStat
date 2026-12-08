@@ -181,10 +181,24 @@ static const char* const GUI_ALARM_WORD[8] = {
 // Alarm limits as "limit <word> <value|off>" names them (order of GuiSnapshot::lim)
 static const char* const GUI_LIMIT_WORD[7] = { "high", "low", "loss", "temp", "batt", "signal", "lost" };
 
+// Large plain-data buffers (screen and web snapshots, alarm logs: about 80 KB together) live in
+// PSRAM when the board has it. On the S3 the on-chip RAM is needed by Wi-Fi, the LVGL draw buffer
+// and the RGB panel's bounce buffers; these are only copied a few times a second, so they add
+// almost no PSRAM traffic. Called while globals are set up: PSRAM is already in the heap then
+// (CONFIG_SPIRAM_BOOT_INIT). Boards without PSRAM get on-chip RAM, as before. Zeroed like a global.
+#include <esp_heap_caps.h>
+template <typename T> static T& wsBigBuffer() {
+  void* p = heap_caps_calloc_prefer(1, sizeof(T), 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_8BIT);
+  if (!p) abort();   // can't happen at start-up with this much free RAM; a reset says so loudly
+  return *static_cast<T*>(p);
+}
+
 #if WS_ENABLE_GUI
 
 #include <lvgl.h>
 #include "lvgl_v8_port.h"
+#include <esp_memory_utils.h>
+#include <variant>
 
 // ------------------------------------------------------------------
 // Look and layout
@@ -227,10 +241,10 @@ static const uint32_t GUI_TOAST_MS    = 5000;
 // Data exchange with loop()
 // ------------------------------------------------------------------
 static SemaphoreHandle_t guiSnapMux = nullptr;
-static GuiSnapshot guiShared;       // written by loop() (guiSubmit), read by the LVGL timer
-static GuiSnapshot guiView;         // the LVGL task's own copy
-static GuiLog      guiLogShared;    // same for the alarm log
-static GuiLog      guiLogView;
+static GuiSnapshot& guiShared    = wsBigBuffer<GuiSnapshot>();  // written by loop() (guiSubmit), read by the LVGL timer
+static GuiSnapshot& guiView      = wsBigBuffer<GuiSnapshot>();  // the LVGL task's own copy
+static GuiLog&      guiLogShared = wsBigBuffer<GuiLog>();       // same for the alarm log
+static GuiLog&      guiLogView   = wsBigBuffer<GuiLog>();
 static portMUX_TYPE guiCmdMux = portMUX_INITIALIZER_UNLOCKED;
 static char     guiCmdQ[WS_GUI_CMDQ][WS_GUI_CMD_LEN];
 static uint8_t  guiCmdHead = 0, guiCmdCount = 0;
@@ -1446,8 +1460,33 @@ static void uiTick(lv_timer_t* tm) {
 // Start-up (from setup(), before BLE)
 // ------------------------------------------------------------------
 static esp_panel::board::Board* guiBoard = nullptr;
+static uint32_t guiLcdClockHz   = 0;   // pixel clock and bounce buffer in use (read back after start)
+static uint32_t guiLcdBounceRows = 0;
 
-bool guiBegin() {
+// Bounce buffer heights the panel library accepts: they must divide half the frame (300 rows)
+inline bool guiLcdBounceRowsValid(int rows) {
+  return rows == 5 || rows == 6 || rows == 10 || rows == 12 || rows == 15 || rows == 20 || rows == 25 || rows == 30;
+}
+
+// "lcd": what the panel runs at now, and how the on-chip RAM is shared out
+void guiLcdPrint(Print& out) {
+  out.printf("Pixel clock    %.1f MHz (about %.0f frames/s)\n", guiLcdClockHz / 1e6,
+             guiLcdClockHz / (double)((GUI_W + 24 + 160 + 160) * (GUI_H + 2 + 23 + 12)));
+  out.printf("Bounce buffers 2 x %lu rows (%lu bytes of on-chip RAM)\n", (unsigned long)guiLcdBounceRows,
+             (unsigned long)(2 * guiLcdBounceRows * GUI_W * 2));
+  uint32_t onchip, psram, psramPeak;
+  ws_lv_mem_stats(&onchip, &psram, &psramPeak);
+  out.printf("LVGL memory    %lu bytes on chip, %lu in PSRAM (most ever in PSRAM: %lu)\n",
+             (unsigned long)onchip, (unsigned long)psram, (unsigned long)psramPeak);
+  out.printf("On-chip RAM    %lu bytes free, largest block %lu, lowest since start %lu\n",
+             (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned long)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+  out.printf("Snapshots      in %s\n", esp_ptr_external_ram(&guiView) ? "PSRAM" : "on-chip RAM");
+}
+
+// clockMHz / bounceRows: "lcd clock" / "lcd bounce" settings, 0 = the board's default (21 MHz, 10 rows)
+bool guiBegin(uint8_t clockMHz, uint8_t bounceRows) {
   guiSnapMux = xSemaphoreCreateMutex();
   memset(&guiShared, 0, sizeof(guiShared));
   memset(&guiView, 0, sizeof(guiView));
@@ -1456,7 +1495,36 @@ bool guiBegin() {
 
   guiBoard = new esp_panel::board::Board();
   if (!guiBoard->init())  { Serial.println("Display: board init failed - running without the touchscreen"); return false; }
+
+  // The RGB panel streams the whole frame from PSRAM through two on-chip bounce buffers. A lower
+  // pixel clock needs less PSRAM bandwidth; taller bounce buffers give the refill more slack. Both
+  // must be set between init() and begin().
+  using esp_panel::drivers::BusRGB;
+  auto* lcd = guiBoard->getLCD();
+  BusRGB* rgb = nullptr;
+  if (lcd && lcd->getBus() && lcd->getBus()->getBasicAttributes().type == ESP_PANEL_BUS_TYPE_RGB) {
+    rgb = static_cast<BusRGB*>(lcd->getBus());
+    if (clockMHz && !rgb->configRGB_FreqHz((uint32_t)clockMHz * 1000000UL))
+      Serial.println("Display: could not set the pixel clock - using the board's default");
+    if (bounceRows && guiLcdBounceRowsValid(bounceRows) &&
+        !rgb->configRGB_BounceBufferSize((uint32_t)GUI_W * bounceRows))
+      Serial.println("Display: could not set the bounce buffer size - using the board's default");
+  }
+
   if (!guiBoard->begin()) { Serial.println("Display: board start failed - running without the touchscreen"); return false; }
+
+  if (rgb) {
+    const auto& rp = rgb->getConfig().refresh_panel;
+    if (auto* full = std::get_if<BusRGB::RefreshPanelFullConfig>(&rp)) {
+      guiLcdClockHz = full->timings.pclk_hz;
+      guiLcdBounceRows = full->bounce_buffer_size_px / GUI_W;
+    } else if (auto* part = std::get_if<BusRGB::RefreshPanelPartialConfig>(&rp)) {
+      guiLcdClockHz = part->pclk_hz;
+      guiLcdBounceRows = part->bounce_buffer_size_px / GUI_W;
+    }
+  }
+  Serial.printf("Display: pixel clock %.1f MHz, bounce buffers %lu rows ('lcd' to change)\n",
+                guiLcdClockHz / 1e6, (unsigned long)guiLcdBounceRows);
   if (!lvgl_port_init(guiBoard->getLCD(), guiBoard->getTouch())) {
     Serial.println("Display: LVGL start failed - running without the touchscreen");
     return false;
@@ -1571,12 +1639,15 @@ bool guiBegin() {
 
   guiReady = true;
   Serial.println("Display: ready");
+  guiLcdPrint(Serial);   // RAM left for Wi-Fi, which starts next
   return true;
 }
 
 #else   // !WS_ENABLE_GUI
 
-inline bool guiBegin() { return false; }
+inline bool guiBegin(uint8_t, uint8_t) { return false; }
+inline bool guiLcdBounceRowsValid(int) { return false; }
+inline void guiLcdPrint(Print&) {}
 inline void guiSubmit(const GuiSnapshot&) {}
 inline bool guiSubmitLog(const GuiLog&) { return true; }
 inline bool guiTakeCommand(char*, size_t) { return false; }

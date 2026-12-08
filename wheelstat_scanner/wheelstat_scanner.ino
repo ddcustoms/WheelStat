@@ -279,6 +279,9 @@ uint32_t      trailerSinceMs = 0;       // when the trailer was last switched on
 bool          screenDim    = false;
 uint8_t       dimPct       = 60;        // brightness when dimmed, %
 uint8_t       wizardReq    = 0;        // "wizard": the screen opens the setup wizard when this changes
+// Touchscreen panel refresh ("lcd clock|bounce", saved as "lcdclk" / "lcdbb", used at start-up; 0 = board default)
+uint8_t       lcdClockMHz  = 0;
+uint8_t       lcdBounceRows = 0;
 
 // Touchscreen bookkeeping (loop() only)
 uint32_t      foundSeq    = 0;          // a scan finished
@@ -291,7 +294,7 @@ char          statusErr[48] = "";
 bool          statusAcked   = false;
 
 // Alarm log since start-up (RAM only): raised, acknowledged, cleared
-GuiLog        alarmLog;
+GuiLog&       alarmLog = wsBigBuffer<GuiLog>();   // PSRAM when there is some (wheelstat_gui.h)
 uint32_t      logSubmitted = 0;
 
 RxItem        rxq[RXQ_LEN];      // ring buffer, guarded by mux
@@ -654,6 +657,22 @@ void saveDim() {
   prefs.begin("wheelstat", false);
   prefs.putBool("dim", screenDim);
   prefs.putUChar("dimpct", dimPct);
+  prefs.end();
+}
+
+void loadLcd() {
+  prefs.begin("wheelstat", true);
+  uint8_t c = prefs.getUChar("lcdclk", 0);
+  uint8_t b = prefs.getUChar("lcdbb", 0);
+  prefs.end();
+  lcdClockMHz   = (c >= 12 && c <= 24) ? c : 0;
+  lcdBounceRows = guiLcdBounceRowsValid(b) ? b : 0;
+}
+
+void saveLcd() {
+  prefs.begin("wheelstat", false);
+  prefs.putUChar("lcdclk", lcdClockMHz);
+  prefs.putUChar("lcdbb", lcdBounceRows);
   prefs.end();
 }
 
@@ -1893,6 +1912,45 @@ void dimCommand(String rest) {
   Con.printf("Screen dim %s (brightness when dimmed: %u %%)\n", screenDim ? "ON" : "off", (unsigned)dimPct);
 }
 
+// lcd [clock <12-24> | bounce <rows> | default]: the RGB panel's pixel clock (MHz) and bounce
+// buffer height (rows), saved and used at the next start-up. Flickering lines on the 5B mean the
+// refresh, which streams the frame from PSRAM, falls behind: a lower clock needs less PSRAM
+// bandwidth (fewer frames/s), taller bounce buffers give more slack (2 x rows x 2 KB on-chip RAM).
+void lcdCommand(String rest) {
+  rest.trim();
+  rest.toLowerCase();
+  if (!WS_ENABLE_GUI) { Con.println("This unit has no touchscreen."); return; }
+  String word = rest, arg;
+  int sp = rest.indexOf(' ');
+  if (sp >= 0) { word = rest.substring(0, sp); arg = rest.substring(sp + 1); arg.trim(); }
+  if (rest.length() == 0) {
+    guiLcdPrint(Con);
+    Con.printf("Saved for the next start: clock %s, bounce %s\n",
+               lcdClockMHz ? (String(lcdClockMHz) + " MHz").c_str() : "default (21 MHz)",
+               lcdBounceRows ? (String(lcdBounceRows) + " rows").c_str() : "default (10 rows)");
+    return;
+  }
+  if (word == "clock") {
+    int mhz = arg.toInt();
+    if (arg == "default") mhz = 0;
+    else if (mhz < 12 || mhz > 24) { Con.println("Usage: lcd clock <12-24>|default   (pixel clock in MHz; the board's default is 21)"); return; }
+    lcdClockMHz = (uint8_t)mhz;
+  } else if (word == "bounce") {
+    int rows = arg.toInt();
+    if (arg == "default") rows = 0;
+    else if (!guiLcdBounceRowsValid(rows)) { Con.println("Usage: lcd bounce <5|6|10|12|15|20|25|30>|default   (rows; the board's default is 10)"); return; }
+    lcdBounceRows = (uint8_t)rows;
+  } else if (word == "default") {
+    lcdClockMHz = 0;
+    lcdBounceRows = 0;
+  } else {
+    Con.println("Usage: lcd [clock <12-24>|bounce <rows>|default]");
+    return;
+  }
+  saveLcd();
+  Con.println("Saved. It takes effect at the next start: type 'restart'.");
+}
+
 // Follows the trailer switch and the vehicle type: the trailer's tyres are set aside or brought
 // back, and the repeater (only used with a trailer) is ignored or used. Called after every change
 // and once at start-up.
@@ -2358,7 +2416,8 @@ void printHelp() {
                    "          rf <command> (run on the RF unit) | rpt <command> (run on the repeater) |\n"
                    "          limit [high|low|loss|temp|batt|signal|lost|default] [value|off] |\n"
                    "          alarms | ack [idx [alarm]] | ack status | log [clear] | save | clear | help"));
-  if (WS_ENABLE_GUI) Con.println(F("          dim [on|off|<10-90>]   (touchscreen brightness at night)"));
+  if (WS_ENABLE_GUI) Con.println(F("          dim [on|off|<10-90>]   (touchscreen brightness at night)\n"
+                                   "          lcd [clock <12-24>|bounce <rows>|default] | restart   (panel refresh, after a restart)"));
   if (WS_ENABLE_WEB) Con.println(F("          web [on|off|pass <password>] | load [reset|save]   (web page)"));
 }
 
@@ -2462,6 +2521,13 @@ void handleCommand(String line) {
   else if (cmd == "vehicle") vehicleCommand(rest);
   else if (cmd == "trailer") trailerCommand(rest);
   else if (cmd == "dim")    dimCommand(rest);
+  else if (cmd == "lcd")    lcdCommand(rest);
+  else if (cmd == "restart") {
+    Con.println("Restarting...");
+    Con.flush();
+    delay(200);
+    ESP.restart();
+  }
   else if (cmd == "wizard") {
     wizardReq++;
     if (WS_ENABLE_GUI || webRunning()) Con.println("Setup wizard opened on the screen / web page.");
@@ -2587,7 +2653,7 @@ static_assert(AL_HIGH_P == 0x01 && AL_LOW_P == 0x02 && AL_LOSS == 0x04 && AL_HIG
 
 static const uint32_t GUI_PUBLISH_MS = 500;
 static const uint32_t STATUS_GRACE_MS = 8000;   // after start-up, before a missing RF unit counts as a fault
-GuiSnapshot guiBuild;            // global: too big for loop()'s stack
+GuiSnapshot& guiBuild = wsBigBuffer<GuiSnapshot>();   // too big for loop()'s stack; PSRAM when there is some
 uint32_t    guiLastPublish = 0;
 
 // The unit fault for the header: RF unit not answering (nothing is read without it), or the
@@ -2831,10 +2897,11 @@ void setup() {
   loadRadio();
   loadVehicle();
   loadDim();
+  loadLcd();
   applyTrailerState(false);  // trailer off or no trailer: its tyres set aside, repeater not used
   memset(&alarmLog, 0, sizeof(alarmLog));
   cmdCounter = (uint8_t)random(256);   // hardware RNG: a restart does not repeat the last command id
-  bool haveScreen = guiBegin();   // touchscreen (false on boards without one)
+  bool haveScreen = guiBegin(lcdClockMHz, lcdBounceRows);   // touchscreen (false on boards without one)
   startEspNow();   // before BLE init; both radios share the 2.4 GHz front end
 
   if (WS_ENABLE_LINK) {
