@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/logo/wheelstat-icon.svg" alt="WheelStat logo: a tyre with a pressure gauge inside" width="180">
+  <img src="docs/logo/wheelstat-banner.png" alt="WheelStat: DIY tyre-pressure monitor for 4WD and caravan" width="100%">
 </p>
 
 # WheelStat
