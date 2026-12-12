@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/logo/wheelstat-icon.svg" alt="WheelStat logo: a tyre with a pressure gauge inside" width="180">
+</p>
+
 # WheelStat
 
 **An open-source tyre-pressure monitor for a vehicle and its trailer, built from ESP32 boards and off-the-shelf TPMS sensors.**
